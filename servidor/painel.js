@@ -261,7 +261,8 @@ function criarPainel(ctx) {
   // Área restrita da clínica (24/11): "Começar do zero" saiu do programa da clínica e ficou só aqui
   const NOMES_PARTES = { appointments: ['consulta', 'consultas'], patients: ['paciente', 'pacientes'], dentists: ['dentista', 'dentistas'],
     blocks: ['bloqueio', 'bloqueios'], lunchDays: ['almoço do dia', 'almoços do dia'], replies: ['resposta de paciente', 'respostas de pacientes'],
-    prostheses: ['prótese', 'próteses'], orcamentos: ['orçamento', 'orçamentos'] };
+    prostheses: ['prótese', 'próteses'], orcamentos: ['orçamento', 'orçamentos'],
+    fichas: ['atendimento da ficha', 'atendimentos da ficha'], mkContatos: ['mensagem de marketing', 'mensagens de marketing'] };
   const contagemTxt = n => Object.keys(NOMES_PARTES).filter(k => n[k]).map(k => `${n[k]} ${NOMES_PARTES[k][n[k] === 1 ? 0 : 1]}`).join(', ');
   function caixaRestrita(info, c) {
     if (!zerarClinica) return '';

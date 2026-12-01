@@ -320,7 +320,7 @@ function fazerCopia() {
 // Antes, guarda uma cópia do arquivo da clínica (em copias/). Apaga consultas, pacientes e dentistas e o que depende
 // deles (as mesmas partes do Começar do zero do programa); usuários, senhas, configurações, tipos e anotações continuam.
 // Nova "época" com "zero-" na frente: cada aparelho guarda o que tinha, esvazia a agenda e recebe tudo de novo do servidor.
-const PARTES_ZERAR = ['appointments', 'patients', 'dentists', 'blocks', 'lunchDays', 'replies', 'prostheses', 'orcamentos'];
+const PARTES_ZERAR = ['appointments', 'patients', 'dentists', 'blocks', 'lunchDays', 'replies', 'prostheses', 'orcamentos', 'fichas', 'mkContatos'];   // 01/12: ficha e contatos de marketing
 function contarParaZerar(d) {
   const n = {};
   for (const r of d.prepare("SELECT substr(key, 1, instr(key, ':') - 1) parte, COUNT(*) n FROM registros WHERE op != 'apagar' GROUP BY parte").all()) {

@@ -11261,6 +11261,1600 @@
   })();
   // ---------- fim dos pedidos de 24/11 ----------
 
+  // ---------- Pedidos de 01/12: histórico de tudo do paciente, Ficha do paciente e Marketing ----------
+  //  1) Histórico: remarcações e mudanças de horário, dentista, tipo, tempo e status de cada consulta ficam gravadas na
+  //     própria consulta (a.mudancas). Mudanças no cadastro do paciente (p.mudancas) e na situação ou no valor do
+  //     orçamento (o.mudancas) também. Tudo é anotado na hora de gravar (save), comparando com a última "foto":
+  //     o que chega de outro aparelho e o Desfazer não viram mudança nova (lá já foi anotado).
+  //     Aparece nas Consultas do cadastro, no detalhe da consulta e no "Histórico completo" do paciente.
+  //  2) Ficha do paciente (db.fichas, sincroniza como "fichas:<id>", área Pacientes): data, dentes, procedimento,
+  //     dentista e valor de cada atendimento. Excluir pede o motivo e o atendimento fica riscado no histórico.
+  //  3) Marketing (Menu → Pacientes → Marketing): atalhos, filtros, planilha do Excel (.xlsx, só o administrador) e
+  //     WhatsApp um por um. Cada conversa aberta vira um registro "mkContatos:<id>"; "Não quer receber mensagens de
+  //     marketing" fica no cadastro do paciente (p.semMarketing).
+  //  Quem pode: o mesmo do orçamento (administrador e recepção). O perfil Dentista continua sem ver os pacientes.
+  const quemSou = () => { const u = currentUser(); return u ? u.name : ''; };
+  const ST_NOME = { scheduled: 'Em aberto', arrived: 'Veio', no_show: 'Não veio', deleted: 'Excluída' };
+  Object.assign(I, {
+    ficha: ic('<rect x="5" y="4" width="14" height="17" rx="1"/><path d="M9 4V2.8h6V4M8.5 10h7M8.5 14h7M8.5 18h4"/>'),
+    mega: ic('<path d="M3 10v4h3l7 4V6L6 10z"/><path d="M17 9a4 4 0 0 1 0 6M19.5 6.5a7.5 7.5 0 0 1 0 11"/>'),
+    hist: ic('<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4.5h4.5"/><path d="M12 7.5V12l3 2"/>')
+  });
+
+  // ===== 1) Histórico de mudanças (consultas, cadastro e orçamentos) =====
+  const HM_MAX = 40;   // mudanças guardadas por registro (as mais antigas saem)
+  const HM_SEP = '\u0001';
+  const HM_CAMPOS = [['name', 'Nome'], ['phone', 'Telefone'], ['birth', 'Nascimento'], ['cpf', 'CPF'], ['rg', 'RG'], ['address', 'Endereço'], ['semMarketing', 'Não quer receber mensagens de marketing']];
+  const HM_CONS = ['date', 'start', 'dentistId', 'typeName', 'duration', 'status', 'released'];
+  const hmConsulta = a => [a.date || '', a.start || '', a.dentistId || '', a.typeName || '', Number(a.duration) || 0, a.status || '', a.released ? 1 : 0].join(HM_SEP);
+  const hmPaciente = p => HM_CAMPOS.map(([k]) => k === 'semMarketing' ? (p[k] ? '1' : '') : (p[k] == null ? '' : String(p[k]))).join(HM_SEP);
+  const orcsDb = () => Array.isArray(db.orcamentos) ? db.orcamentos : [];
+  const ficsDb = () => Array.isArray(db.fichas) ? db.fichas : [];
+  const mkContDb = () => Array.isArray(db.mkContatos) ? db.mkContatos : [];
+  const hmOrc = o => [o.situacao || 'aberto', orcTotal(o), o.patientId || '', o.numero || ''].join(HM_SEP);
+  let hmDb = null, hmPular = false;
+  const hmFoto = { a: new Map(), p: new Map(), o: new Map(), dono: new Map(), ed: new Map() };
+  function hmTirarFoto() {
+    hmDb = db;
+    hmFoto.a = new Map(db.appointments.map(a => [a.id, hmConsulta(a)]));
+    hmFoto.dono = new Map(db.appointments.map(a => [a.id, a.patientId]));
+    hmFoto.p = new Map(db.patients.map(p => [p.id, hmPaciente(p)]));
+    hmFoto.ed = new Map(db.patients.map(p => [p.id, p.editedAt || '']));
+    hmFoto.o = new Map(orcsDb().filter(o => o && o.id).map(o => [o.id, hmOrc(o)]));
+  }
+  function hmAnotar(x, m) {
+    if (!Array.isArray(x.mudancas)) x.mudancas = [];
+    x.mudancas.push(m);
+    if (x.mudancas.length > HM_MAX) x.mudancas.splice(0, x.mudancas.length - HM_MAX);
+  }
+  function hmRegistrar() {
+    if (hmDb !== db || hmPular) { hmPular = false; hmTirarFoto(); return; }
+    const em = new Date().toISOString(), por = quemSou();
+    const novaA = new Map(), novoDono = new Map(), mudouDono = new Map();
+    db.appointments.forEach(a => {
+      const agora = hmConsulta(a), antes = hmFoto.a.get(a.id), dono = hmFoto.dono.get(a.id);
+      novaA.set(a.id, agora); novoDono.set(a.id, a.patientId);
+      if (dono && dono !== a.patientId) mudouDono.set(dono, a.patientId);
+      if (antes === undefined || antes === agora) return;
+      const v0 = antes.split(HM_SEP), v1 = agora.split(HM_SEP), de = {}, para = {};
+      const val = (k, v) => k === 'duration' ? Number(v) : k === 'released' ? v === '1' : v;
+      HM_CONS.forEach((k, i) => { if (v0[i] !== v1[i]) { de[k] = val(k, v0[i]); para[k] = val(k, v1[i]); } });
+      if ('date' in para || 'start' in para) { de.date = v0[0]; de.start = v0[1]; para.date = v1[0]; para.start = v1[1]; }
+      hmAnotar(a, { em, por, de, para });
+    });
+    // Cadastro do paciente: quais campos mudaram (de → para)
+    const novaP = new Map(), novaEd = new Map(), editados = [];
+    db.patients.forEach(p => {
+      const agora = hmPaciente(p), antes = hmFoto.p.get(p.id);
+      novaP.set(p.id, agora); novaEd.set(p.id, p.editedAt || '');
+      if (hmFoto.ed.has(p.id) && hmFoto.ed.get(p.id) !== (p.editedAt || '')) editados.push(p);
+      if (antes === undefined || antes === agora) return;
+      const v0 = antes.split(HM_SEP), v1 = agora.split(HM_SEP), campos = [];
+      HM_CAMPOS.forEach(([k], i) => { if (v0[i] !== v1[i]) campos.push({ c: k, de: v0[i], para: v1[i] }); });
+      if (campos.length) hmAnotar(p, { em, por, campos });
+    });
+    // Orçamentos: situação e valor; orçamento excluído fica anotado no paciente
+    const novaO = new Map();
+    orcsDb().forEach(o => {
+      if (!o || !o.id) return;
+      const agora = hmOrc(o), antes = hmFoto.o.get(o.id);
+      novaO.set(o.id, agora);
+      if (antes === undefined || antes === agora) return;
+      const v0 = antes.split(HM_SEP), v1 = agora.split(HM_SEP), m = { em, por };
+      if (v0[2] && v0[2] !== v1[2]) mudouDono.set(v0[2], v1[2]);
+      if (v0[0] !== v1[0]) m.sit = [v0[0], v1[0]];
+      if (v0[1] !== v1[1]) m.total = [Number(v0[1]), Number(v1[1])];
+      if (m.sit || m.total) hmAnotar(o, m);
+    });
+    hmFoto.o.forEach((v, id) => {
+      if (novaO.has(id)) return;
+      const x = v.split(HM_SEP), p = getPatient(x[2]);
+      if (p) hmAnotar(p, { em, por, orcExcluido: { numero: x[3], total: Number(x[1]), sit: x[0] } });
+    });
+    // Pacientes juntados (cadastro repetido): a ficha e os contatos de marketing vão para o cadastro que ficou
+    const sairam = [...hmFoto.p.keys()].filter(id => !novaP.has(id));
+    if (sairam.length) {
+      const ficou = editados.length === 1 ? editados[0].id : null;
+      sairam.forEach(id => {
+        const alvo = (mudouDono.has(id) && getPatient(mudouDono.get(id))) ? mudouDono.get(id) : ficou;
+        if (!alvo) return;
+        ficsDb().forEach(f => { if (f && f.patientId === id) f.patientId = alvo; });
+        mkContDb().forEach(c => { if (c && c.patientId === id) c.patientId = alvo; });
+      });
+    }
+    hmFoto.a = novaA; hmFoto.dono = novoDono; hmFoto.p = novaP; hmFoto.ed = novaEd; hmFoto.o = novaO;
+  }
+  const _save0112 = save;
+  save = function () {
+    if (!storageProblem) { try { hmRegistrar(); } catch (e) { hmPular = true; } }   // o histórico nunca impede de gravar
+    return _save0112.apply(this, arguments);
+  };
+  // O que chega de outro aparelho já vem com o histórico de lá: só atualiza a "foto"
+  const _applyRemote0112 = applyRemote;
+  applyRemote = function (c) {
+    const r = _applyRemote0112.apply(this, arguments);
+    try {
+      if (hmDb === db && c && typeof c.key === 'string') {
+        const i = c.key.indexOf(':'), part = c.key.slice(0, i), id = c.key.slice(i + 1);
+        if (part === 'appointments') { const a = getAppt(id); if (a) { hmFoto.a.set(id, hmConsulta(a)); hmFoto.dono.set(id, a.patientId); } else { hmFoto.a.delete(id); hmFoto.dono.delete(id); } }
+        if (part === 'patients') { const p = getPatient(id); if (p) { hmFoto.p.set(id, hmPaciente(p)); hmFoto.ed.set(id, p.editedAt || ''); } else { hmFoto.p.delete(id); hmFoto.ed.delete(id); } }
+        if (part === 'orcamentos') { const o = getOrc(id); if (o) hmFoto.o.set(id, hmOrc(o)); else hmFoto.o.delete(id); }
+      }
+    } catch (e) { hmPular = true; }
+    return r;
+  };
+  // Desfazer e Refazer voltam o registro como era (com o histórico de então): não é mudança nova
+  const _desfAplicar0112 = desfAplicar;
+  desfAplicar = function () {
+    hmPular = true;
+    try { return _desfAplicar0112.apply(this, arguments); }
+    finally { hmPular = false; hmTirarFoto(); }
+  };
+  hmTirarFoto();
+
+  // Textos das mudanças
+  const hmHora = d => d ? `${fmtDMY(d.date)} às ${d.start}` : '';
+  const hmDent = id => id ? (dentistName(id) || 'dentista que saiu') : 'sem dentista';
+  // Uma mudança de consulta em frases curtas. curta: só remarcação e mudanças de horário, dentista, tipo e tempo
+  function hmFrases(m, curta) {
+    const de = m.de || {}, pa = m.para || {}, out = [];
+    const moveu = 'date' in pa || 'start' in pa;
+    const reabriu = moveu && pa.status === 'scheduled' && (de.status === 'no_show' || de.status === 'arrived');
+    if (moveu) out.push(`Remarcada de ${hmHora(de)} para ${hmHora(pa)}${reabriu ? ` (estava como ${ST_NOME[de.status]})` : ''}`);
+    if ('dentistId' in pa) out.push(`Dentista: ${hmDent(de.dentistId)} → ${hmDent(pa.dentistId)}`);
+    if ('typeName' in pa) out.push(`Tipo: ${de.typeName || '—'} → ${pa.typeName || '—'}`);
+    if ('duration' in pa) out.push(`Tempo: ${de.duration} → ${pa.duration} min`);
+    if (curta) return out;
+    if ('status' in pa && !reabriu) out.push(`Status: ${ST_NOME[de.status] || de.status || '—'} → ${ST_NOME[pa.status] || pa.status}`);
+    if (pa.released === true) out.push('Horário da falta liberado');
+    return out;
+  }
+  const hmQuem = m => [fmtStamp(m.em), m.por].filter(Boolean).join(' · ');
+
+  // ===== Histórico completo do paciente (linha do tempo) =====
+  const LN_TIPOS = [['tudo', 'Tudo'], ['consulta', 'Consultas'], ['ficha', 'Ficha'], ['orcamento', 'Orçamentos'], ['cadastro', 'Cadastro'], ['mensagem', 'Mensagens']];
+  const lnValorCampo = (c, v) => {
+    if (c === 'semMarketing') return v ? 'sim' : 'não';
+    if (!v) return 'vazio';
+    if (c === 'birth') return fmtDMY(v);
+    if (c === 'phone') return phoneOut(v);
+    return v;
+  };
+  function lnEventos(p) {
+    const ev = [], add = (em, tipo, txt, por) => { if (em) ev.push({ em, tipo, txt, por: por || '' }); };
+    // Cadastro
+    add(p.createdAt, 'cadastro', 'Cadastro criado');
+    (p.mudancas || []).forEach(m => {
+      if (m.orcExcluido) { const o = m.orcExcluido; add(m.em, 'orcamento', `Orçamento nº ${o.numero || '—'} excluído (${reais(o.total)})`, m.por); return; }
+      if (!m.campos || !m.campos.length) return;
+      const priv = isPrivate();
+      add(m.em, 'cadastro', 'Dados alterados: ' + m.campos.map(x => {
+        const nome = (HM_CAMPOS.find(c => c[0] === x.c) || [x.c, x.c])[1];
+        if (x.c === 'semMarketing') return `${nome}: ${lnValorCampo(x.c, x.para)}`;
+        if (priv && ['cpf', 'rg', 'address'].includes(x.c)) return nome;
+        return `${nome} (de ${lnValorCampo(x.c, x.de)} para ${lnValorCampo(x.c, x.para)})`;
+      }).join('; '), m.por);
+    });
+    if (p.editedAt && !(p.mudancas || []).some(m => m.campos)) add(p.editedAt, 'cadastro', 'Dados do cadastro editados');
+    // Consultas (a consulta em conjunto conta uma vez)
+    const hist = umaPorGrupo(db.appointments.filter(a => a.patientId === p.id).sort((x, y) => (x.date + x.start).localeCompare(y.date + y.start)));
+    hist.forEach(a => {
+      const ms = (a.mudancas || []).slice().sort((x, y) => String(x.em).localeCompare(String(y.em)));
+      const mov = ms.find(m => m.para && ('date' in m.para || 'start' in m.para));
+      const orig = mov ? mov.de : { date: a.date, start: a.start };
+      const tipo = a.typeName ? ` · ${a.typeName}` : '';
+      add(a.scheduledAt, 'consulta', `Consulta marcada para ${hmHora(orig)}${tipo} · ${nomesJuntos(dentistasDaConsulta(a)) || dentistName(a.dentistId) || 'sem dentista'}`);
+      let atual = { date: orig.date, start: orig.start };
+      const temStatus = ms.some(m => m.para && 'status' in m.para);
+      ms.forEach(m => {
+        const de = m.de || {}, pa = m.para || {};
+        const moveu = 'date' in pa || 'start' in pa;
+        const outras = hmFrases(m, true).filter(t => !/^Remarcada/.test(t));
+        if (moveu) {
+          const reabriu = pa.status === 'scheduled' && (de.status === 'no_show' || de.status === 'arrived');
+          add(m.em, 'consulta', `Consulta remarcada de ${hmHora(de)} para ${hmHora(pa)}${reabriu ? ` (estava como ${ST_NOME[de.status]})` : ''}${outras.length ? ' · ' + outras.join(' · ') : ''}`, m.por);
+          atual = { date: pa.date, start: pa.start };
+        } else if (outras.length) add(m.em, 'consulta', `Consulta de ${hmHora(atual)} alterada: ${outras.join(' · ')}`, m.por);
+        if ('status' in pa && !(moveu && pa.status === 'scheduled')) {
+          const s = pa.status, q = hmHora(atual);
+          const txt = s === 'arrived' ? `Veio à consulta de ${q}` : s === 'no_show' ? `Não veio à consulta de ${q}`
+            : s === 'deleted' ? `Consulta de ${q} excluída${a.status === 'deleted' && a.deleteReason ? ' · Motivo: ' + a.deleteReason : ''}`
+            : `Consulta de ${q} voltou para Em aberto`;
+          add(m.em, 'consulta', txt, m.por);
+        }
+        if (pa.released === true) add(m.em, 'consulta', `Horário da falta de ${hmHora(atual)} liberado`, m.por);
+      });
+      // Consultas de antes do histórico (sem mudanças de status anotadas): o que dá para saber pelos campos
+      if (!temStatus) {
+        const q = hmHora(a);
+        if (a.arrivedAt) add(a.arrivedAt, 'consulta', `Veio à consulta de ${q}${a.delayMinutes > 0 ? ` (${a.delayMinutes} min de atraso)` : ''}`);
+        if (a.noShowAt) add(a.noShowAt, 'consulta', `Não veio à consulta de ${q}`);
+        if (a.releasedAt && !ms.some(m => m.para && m.para.released)) add(a.releasedAt, 'consulta', `Horário da falta de ${q} liberado`);
+        if (a.status === 'deleted') add(a.deletedAt, 'consulta', `Consulta de ${q} excluída${a.deleteReason ? ' · Motivo: ' + a.deleteReason : ''}`);
+      }
+      if (a.confirmOpenedAt) add(a.confirmOpenedAt, 'mensagem', `Mensagem de confirmação aberta no WhatsApp (consulta de ${hmHora(a)})`);
+      const r = db.replies && db.replies[a.id];
+      if (r && r.em) add(r.em, 'mensagem', `Paciente ${r.tipo === 'confirmado' ? 'confirmou' : r.tipo === 'cancelado' ? 'cancelou' : 'pediu para remarcar'} a consulta de ${fmtDMY(r.date || a.date)} às ${r.start || a.start}${r.origem === 'area' ? ' (pela área do paciente)' : ' (pelo link)'}`);
+    });
+    // Ficha
+    ficsDb().filter(f => f && f.patientId === p.id).forEach(f => {
+      const procs = (f.itens || []).map(it => it.proc + (it.dentes ? ` (${it.dentes})` : '')).join(', ');
+      add(f.criadoEm, 'ficha', `Atendimento de ${fmtDMY(f.data)} anotado na ficha: ${procs || '—'}`, f.criadoPor);
+      if (f.editadoEm) add(f.editadoEm, 'ficha', `Atendimento de ${fmtDMY(f.data)} corrigido na ficha`, f.editadoPor);
+      if (f.excluidoEm) add(f.excluidoEm, 'ficha', `Atendimento de ${fmtDMY(f.data)} excluído da ficha · Motivo: ${f.motivo || '—'}`, f.excluidoPor);
+    });
+    // Orçamentos
+    orcsDb().filter(o => o && o.patientId === p.id).forEach(o => {
+      add(o.criadoEm, 'orcamento', `Orçamento nº ${o.numero || '—'} feito (${reais(orcTotal(o))}, ${orcSit(o.situacao)[1]})`, o.criadoPor);
+      (o.mudancas || []).forEach(m => {
+        const partes = [];
+        if (m.sit) partes.push(`${orcSit(m.sit[0])[1]} → ${orcSit(m.sit[1])[1]}`);
+        if (m.total) partes.push(`valor ${reais(m.total[0])} → ${reais(m.total[1])}`);
+        add(m.em, 'orcamento', `Orçamento nº ${o.numero || '—'}: ${partes.join(' · ')}`, m.por);
+      });
+      if (o.editadoEm && !(o.mudancas || []).length) add(o.editadoEm, 'orcamento', `Orçamento nº ${o.numero || '—'} editado`, o.editadoPor);
+    });
+    // Marketing
+    mkContDb().filter(c => c && c.patientId === p.id).forEach(c => add(c.em, 'mensagem', `Mensagem de marketing aberta no WhatsApp${c.campanha ? ` (${c.campanha})` : ''}`, c.por));
+    return ev.sort((x, y) => String(y.em).localeCompare(String(x.em)));
+  }
+  function lnAbrir(pid, filtro) {
+    if (!allow('pacientes.ver')) return;
+    const p = getPatient(pid);
+    if (!p) return;
+    let tipo = filtro || 'tudo';
+    openModal(`
+      <div class="modal-head"><div>
+          <button type="button" class="link" id="lnBack">‹ ${esc(p.name)}</button>
+          <h2>Histórico completo</h2>
+        </div>${closeX}</div>
+      <div class="ln-filtros" role="radiogroup" aria-label="Mostrar">${LN_TIPOS.map(([k, t]) => `<button type="button" role="radio" class="md-chip ln-chip" data-ln="${k}" aria-checked="${k === tipo}">${t}</button>`).join('')}</div>
+      <div id="lnLista" class="ln-lista"></div>`, true);
+    const todos = lnEventos(p);
+    const desenhar = () => {
+      const lista = tipo === 'tudo' ? todos : todos.filter(e => e.tipo === tipo);
+      let dia = '', html = '';
+      lista.forEach(e => {
+        const st = fmtStamp(e.em), d = st.slice(0, 10);
+        if (d !== dia) { html += `${dia ? '</ul>' : ''}<h4 class="ln-dia">${d}</h4><ul class="ln">`; dia = d; }
+        html += `<li class="ln-${e.tipo}"><span class="ln-h">${st.slice(11)}</span><span class="ln-t">${esc(e.txt)}${e.por ? `<small>${esc(e.por)}</small>` : ''}</span></li>`;
+      });
+      $('#lnLista').innerHTML = html ? html + '</ul>' : '<p class="muted">Nada anotado aqui ainda.</p>';
+      $$('[data-ln]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.ln === tipo)));
+    };
+    $('.ln-filtros').onclick = e => { const b = e.target.closest('[data-ln]'); if (b) { tipo = b.dataset.ln; desenhar(); } };
+    $('#lnBack').onclick = () => openPatientDetail(p.id);
+    desenhar();
+  }
+
+  // ===== 2) Ficha do paciente =====
+  const ficLista = () => { if (!Array.isArray(db.fichas)) db.fichas = []; return db.fichas; };
+  const getFic = id => ficsDb().find(x => x && x.id === id) || null;
+  const ficDoPaciente = pid => ficsDb().filter(x => x && x.patientId === pid)
+    .sort((x, y) => String(y.data || '').localeCompare(String(x.data || '')) || String(y.criadoEm || '').localeCompare(String(x.criadoEm || '')));
+  const ficAtiva = f => !!f && !f.excluidoEm;
+  const ficTotal = f => (f && f.itens || []).reduce((t, it) => t + (Number(it.valor) || 0), 0);
+  const ficDentistas = f => (f.itens || []).map(it => it.dentistId).filter((v, i, l) => v && l.indexOf(v) === i).sort((x, y) => ordemDent(x) - ordemDent(y));
+  const ficProcsTxt = f => (f.itens || []).map(it => it.proc + (it.dentes ? ` (${it.dentes})` : '')).join(' · ');
+  const ficDaConsultaAchar = a => { const ids = new Set(grupoDe(a).map(x => x.id)); return ficsDb().find(f => ficAtiva(f) && f.apptId && ids.has(f.apptId)) || null; };
+  // Procedimentos para sugerir: tipos de consulta, orçamentos e ficha
+  function ficProcs() {
+    const s = new Map();
+    orcProcs().forEach(t => s.set(norm(t), t));
+    ficsDb().forEach(f => (f.itens || []).forEach(it => { if (it.proc && !s.has(norm(it.proc))) s.set(norm(it.proc), it.proc); }));
+    return [...s.values()].sort((x, y) => String(x).localeCompare(String(y), 'pt-BR'));
+  }
+  // Itens de um orçamento que já entraram na ficha: data do atendimento de cada linha (ou null)
+  function orcFeitosDe(o, fics) {
+    const itens = (o && o.itens) || [], out = itens.map(() => null), sobra = [];
+    const marcas = [];
+    (fics || ficsDb()).forEach(f => { if (!ficAtiva(f)) return; (f.itens || []).forEach(it => { if (it.orc === o.id) marcas.push({ oi: Number(it.oi), proc: norm(it.op || it.proc || ''), data: f.data }); }); });
+    marcas.sort((x, y) => String(x.data).localeCompare(String(y.data)));
+    marcas.forEach(mk => {
+      const i = mk.oi;
+      if (Number.isInteger(i) && itens[i] && !out[i] && norm(itens[i].proc || '') === mk.proc) out[i] = mk.data; else sobra.push(mk);
+    });
+    sobra.forEach(mk => { const j = itens.findIndex((it, k) => !out[k] && norm(it.proc || '') === mk.proc); if (j >= 0) out[j] = mk.data; });
+    return out;
+  }
+  const orcAndamento = (o, fics) => { const fe = orcFeitosDe(o, fics); return { n: fe.length, f: fe.filter(Boolean).length, fe }; };
+
+  // Abre um atendimento da ficha (novo ou um que já existe).
+  // pre: { data, dentistas: [ids], proc, apptId, orc } para começar preenchido. volta: 'paciente' = volta ao cadastro
+  function ficAbrir(id, pid, pre, volta) {
+    if (!allow('pacientes.ver')) return;
+    const f0 = id ? getFic(id) : null;
+    const p = getPatient(f0 ? f0.patientId : pid);
+    if (!p) { toast('Paciente não encontrado.'); return; }
+    if (!f0 && !allow('pacientes.editar')) return;
+    const excl = !!(f0 && f0.excluidoEm);
+    const edita = can('pacientes.editar') && !excl;
+    const dis = edita ? '' : ' disabled';
+    const hoje = todayStr();
+    const ultima = db.appointments.filter(a => a.patientId === p.id && a.status !== 'deleted' && a.date <= hoje).sort((x, y) => (y.date + y.start).localeCompare(x.date + x.start))[0];
+    const dPadrao = (ultima && ultima.dentistId) || state.dentistId || '';
+    const f = f0 ? JSON.parse(JSON.stringify(f0)) : { patientId: p.id, data: (pre && pre.data) || hoje, itens: [], obs: '', apptId: (pre && pre.apptId) || '' };
+    if (!Array.isArray(f.itens)) f.itens = [];
+    if (!f.itens.length) {
+      const ds = pre && pre.dentistas && pre.dentistas.length ? pre.dentistas : [dPadrao];
+      ds.forEach(d => f.itens.push({ dentes: '', proc: (pre && pre.proc) || '', dentistId: d || '', valor: null }));
+    }
+    const dents = activeDentists().slice();
+    f.itens.forEach(it => { const d = getDentist(it.dentistId); if (d && !dents.includes(d)) dents.push(d); });
+    const orcs = orcDoPaciente(p.id).filter(o => (o.itens || []).length);
+    const idade = idadeDe(p.birth);
+    const voltar = () => { closeModal(true); if (volta === 'paciente') openPatientDetail(p.id); };
+    openModal(`
+      <div class="modal-head"><div>
+          ${volta === 'paciente' ? `<button type="button" class="link" id="ficBack">‹ ${esc(p.name)}</button>` : '<div class="eyebrow">Ficha do paciente</div>'}
+          <h2>${f0 ? `Atendimento de ${fmtDMY(f0.data)}` : 'Anotar atendimento'}</h2>
+        </div>${closeX}</div>
+      <form id="ficForm" class="orc fic" novalidate>
+        <div class="orc-pac">
+          <div class="orc-pac-nome">${esc(p.name)}</div>
+          <div class="orc-pac-dados">${[p.phone ? esc(phoneOut(p.phone)) : '', p.birth ? `nasc. ${fmtDMY(p.birth)}${idade != null ? ` (${idade} anos)` : ''}` : ''].filter(Boolean).join(' · ') || '<span class="muted">Sem telefone ou nascimento no cadastro</span>'}</div>
+        </div>
+        ${excl ? `<div class="fic-excl-aviso">Excluído em ${fmtStamp(f0.excluidoEm)}${f0.excluidoPor ? ` por ${esc(f0.excluidoPor)}` : ''} · Motivo: ${esc(f0.motivo || '—')}</div>` : ''}
+        <div class="fic-top">
+          <label class="field"><span class="label">Data do atendimento</span><input type="date" id="ficData" max="${hoje}" value="${esc(f.data || hoje)}"${dis}></label>
+          ${edita && orcs.length ? `<button type="button" class="btn fic-puxar" id="ficPuxar">${I.list}Puxar do orçamento</button>` : ''}
+        </div>
+        <div id="ficPuxarBox" class="fic-px" hidden></div>
+        <div class="orc-itens">
+          <div class="fic-cab" aria-hidden="true"><span>Dente(s)</span><span>Procedimento</span><span>Dentista</span><span>Valor (R$)</span><span></span></div>
+          <div id="ficLinhas"></div>
+          ${edita ? '<button type="button" class="link orc-mais" id="ficMais">+ Adicionar procedimento</button>' : ''}
+          <datalist id="ficProcs">${ficProcs().map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+        </div>
+        <div class="orc-total"><span>Total</span><b id="ficTotal">${reais(0)}</b></div>
+        <label class="field"><span class="label">Observações <span class="orc-opc">(opcional)</span></span><textarea id="ficObs" rows="3" placeholder="Ex.: material usado, como o paciente reagiu, próximo passo do tratamento"${dis}>${esc(f.obs || '')}</textarea></label>
+        ${f0 ? `<p class="hint fic-quem">Anotado em ${fmtStamp(f0.criadoEm)}${f0.criadoPor ? ` por ${esc(f0.criadoPor)}` : ''}${f0.editadoEm ? ` · corrigido em ${fmtStamp(f0.editadoEm)}${f0.editadoPor ? ` por ${esc(f0.editadoPor)}` : ''}` : ''}</p>` : ''}
+        <div class="error" id="ficErro" hidden></div>
+        <div id="ficExclBox" class="fic-excl-box" hidden>
+          <label class="field"><span class="label">Motivo da exclusão</span><textarea id="ficMotivo" rows="2" placeholder="Ex.: anotado no paciente errado"></textarea></label>
+          <p class="hint">O atendimento sai das contas, mas continua riscado no histórico do paciente.</p>
+          <div class="fic-excl-bts"><button type="button" class="btn" id="ficExclVoltar">Voltar</button><button type="button" class="btn btn-danger solid" id="ficExclOk">Excluir atendimento</button></div>
+        </div>
+        <div class="modal-foot orc-foot" id="ficPe">
+          ${f0 && edita ? '<button type="button" class="btn btn-danger" id="ficExcluir">Excluir</button>' : ''}
+          <span class="orc-esp"></span>
+          <button type="button" class="btn" id="ficFechar">${edita ? 'Cancelar' : 'Fechar'}</button>
+          ${edita ? '<button type="submit" class="btn btn-primary">Salvar atendimento</button>' : ''}
+        </div>
+      </form>`, true);
+    const caixa = $('#ficLinhas'), form = $('#ficForm');
+    let picker = null, modoLeite = false, mexeu = false;
+    const opDent = sel => `${dents.length ? '' : '<option value="">—</option>'}${sel ? '' : '<option value="">Escolha…</option>'}${sel && !getDentist(sel) ? `<option value="${esc(sel)}" selected>Dentista que saiu</option>` : ''}${dents.map(d => `<option value="${d.id}"${d.id === sel ? ' selected' : ''}>${esc(d.name)}</option>`).join('')}`;
+    const orcNum = oid => { const o = getOrc(oid); return o ? o.numero || '' : ''; };
+    const linhaHtml = (it, i) => `<div class="fic-lin" data-i="${i}">
+        <div class="orc-dentes"><input class="orc-d fic-d" value="${esc(it.dentes || '')}" placeholder="Ex.: 11, 12" aria-label="Dente(s) da linha ${i + 1}"${dis}>${edita ? `<button type="button" class="orc-dbt" data-od="${i}" title="Escolher no desenho dos dentes" aria-label="Escolher os dentes da linha ${i + 1}" aria-expanded="${picker === i}">${I.tooth}</button>` : ''}</div>
+        <input class="orc-p fic-p" list="ficProcs" value="${esc(it.proc || '')}" placeholder="Procedimento" aria-label="Procedimento da linha ${i + 1}"${dis}>
+        <select class="fic-dt" aria-label="Dentista da linha ${i + 1}"${dis}>${opDent(it.dentistId)}</select>
+        <input class="orc-v fic-v" inputmode="decimal" value="${esc(valorCampo(it.valor))}" placeholder="0,00" aria-label="Valor da linha ${i + 1}"${dis}>
+        ${edita ? `<button type="button" class="orc-x" data-ox="${i}" title="Tirar esta linha" aria-label="Tirar a linha ${i + 1}">${I.x}</button>` : '<span></span>'}
+        ${it.orc ? `<span class="fic-orig">Do orçamento nº ${esc(orcNum(it.orc))}</span>` : ''}
+      </div>${picker === i ? odontoHtml(it) : ''}`;
+    function odontoHtml(it) {
+      const sel = new Set(lerDentes(it.dentes)), Q = modoLeite ? ODONTO.leite : ODONTO.perm;
+      const bt = n => `<button type="button" class="od-d" data-dn="${n}" aria-pressed="${sel.has(n)}">${n}</button>`;
+      return `<div class="orc-odonto">
+        <div class="od-top"><b>${modoLeite ? 'Dentes de leite' : 'Dentes permanentes'}</b><button type="button" class="link small" data-odm="1">${modoLeite ? 'Ver permanentes' : 'Ver dentes de leite'}</button></div>
+        <div class="od-arc"><span class="od-lado">Superior</span><div class="od-q">${Q[0].map(bt).join('')}</div><div class="od-q">${Q[1].map(bt).join('')}</div></div>
+        <div class="od-arc"><span class="od-lado">Inferior</span><div class="od-q">${Q[2].map(bt).join('')}</div><div class="od-q">${Q[3].map(bt).join('')}</div></div>
+        <div class="od-pe"><span class="hint">Toque nos dentes. Também dá para escrever no campo.</span><button type="button" class="btn btn-small" data-odok="1">Pronto</button></div>
+      </div>`;
+    }
+    const somar = () => { $('#ficTotal').textContent = reais(f.itens.reduce((t, it) => t + (Number(it.valor) || 0), 0)); };
+    const desenhar = () => { caixa.innerHTML = f.itens.map(linhaHtml).join(''); somar(); };
+    const erro = msg => { const el = $('#ficErro'); el.textContent = msg; el.hidden = false; el.scrollIntoView({ block: 'nearest' }); return false; };
+    desenhar();
+    form.addEventListener('input', () => { mexeu = true; });
+    caixa.addEventListener('input', e => {
+      const lin = e.target.closest('.fic-lin');
+      if (!lin) return;
+      const it = f.itens[Number(lin.dataset.i)];
+      if (!it) return;
+      if (e.target.classList.contains('fic-d')) it.dentes = e.target.value;
+      if (e.target.classList.contains('fic-p')) it.proc = e.target.value;
+      if (e.target.classList.contains('fic-v')) it.valor = lerReais(e.target.value);
+      somar();
+      $('#ficErro').hidden = true;
+    });
+    caixa.addEventListener('change', e => {
+      if (!e.target.classList.contains('fic-dt')) return;
+      const it = f.itens[Number(e.target.closest('.fic-lin').dataset.i)];
+      if (it) it.dentistId = e.target.value;
+      mexeu = true;
+    });
+    caixa.addEventListener('focusout', e => {
+      if (!e.target.classList.contains('fic-v')) return;
+      const it = f.itens[Number(e.target.closest('.fic-lin').dataset.i)];
+      if (it && it.valor != null) e.target.value = valorCampo(it.valor);
+    });
+    caixa.addEventListener('click', e => {
+      const x = e.target.closest('[data-ox]');
+      if (x) {
+        const i = Number(x.dataset.ox);
+        if (f.itens.length > 1) f.itens.splice(i, 1); else f.itens[0] = { dentes: '', proc: '', dentistId: dPadrao, valor: null };
+        picker = null; mexeu = true; desenhar();
+        return;
+      }
+      const od = e.target.closest('[data-od]');
+      if (od) { const i = Number(od.dataset.od); picker = picker === i ? null : i; desenhar(); return; }
+      if (e.target.closest('[data-odm]')) { modoLeite = !modoLeite; desenhar(); return; }
+      if (e.target.closest('[data-odok]')) { const i = picker; picker = null; desenhar(); const d = $(`.fic-lin[data-i="${i}"] .fic-p`); if (d && !phoneMQ.matches) d.focus(); return; }
+      const dn = e.target.closest('[data-dn]');
+      if (dn && picker != null) {
+        const it = f.itens[picker], sel = new Set(lerDentes(it.dentes)), n = Number(dn.dataset.dn);
+        if (sel.has(n)) sel.delete(n); else sel.add(n);
+        it.dentes = juntarDentes([...sel]);
+        mexeu = true; desenhar();
+      }
+    });
+    if ($('#ficMais')) $('#ficMais').onclick = () => {
+      const ult = f.itens[f.itens.length - 1];
+      f.itens.push({ dentes: '', proc: '', dentistId: (ult && ult.dentistId) || dPadrao, valor: null });
+      picker = null; desenhar();
+      const l = $$('.fic-lin .fic-d', caixa).pop();
+      if (l && !phoneMQ.matches) l.focus();
+    };
+    // Puxar do orçamento: marca os itens feitos neste atendimento
+    const box = $('#ficPuxarBox');
+    const abrirPuxar = soOrc => {
+      const lista = soOrc ? orcs.filter(o => o.id === soOrc) : orcs;
+      const fics = ficDoPaciente(p.id).filter(x => !f0 || x.id !== f0.id);
+      const nesta = new Set(f.itens.filter(it => it.orc).map(it => it.orc + '|' + it.oi));
+      box.innerHTML = `<div class="fpx-top"><b>Puxar do orçamento</b><button type="button" class="link small" data-fpx-fechar="1">Fechar</button></div>
+        ${lista.map(o => {
+          const fe = orcFeitosDe(o, fics), s = orcSit(o.situacao);
+          return `<div class="fpx-orc"><div class="fpx-orc-t"><b>Nº ${esc(o.numero || '')}</b> · ${fmtDMY(o.data)} · ${esc(dentistName(o.dentistId) || 'sem dentista')} <span class="pill ${s[2]}">${s[1]}</span></div>
+            ${(o.itens || []).map((it, i) => {
+              const ja = nesta.has(o.id + '|' + i);
+              return `<label class="fpx-it${fe[i] ? ' feito' : ''}"><input type="checkbox" data-fpx="${o.id}|${i}"${ja ? ' disabled checked' : ''}>
+                <span class="fpx-txt">${it.dentes ? `<b>${esc(it.dentes)}</b> · ` : ''}${esc(it.proc)}${Number(it.qtd) > 1 ? ` · ${Number(it.qtd)}x` : ''} · ${reais(orcSubtotal(it))}</span>
+                ${ja ? '<span class="pill st-scheduled">Neste atendimento</span>' : fe[i] ? `<span class="pill st-arrived">Feito em ${fmtDM(fe[i])}</span>` : ''}</label>`;
+            }).join('')}</div>`;
+        }).join('')}
+        <div class="fpx-pe"><span class="hint">Marque o que foi feito neste atendimento.</span><button type="button" class="btn btn-primary btn-small" data-fpx-ok="1">Colocar na ficha</button></div>`;
+      box.hidden = false;
+      box.scrollIntoView({ block: 'nearest' });
+    };
+    if ($('#ficPuxar')) $('#ficPuxar').onclick = () => { if (box.hidden) abrirPuxar(); else box.hidden = true; };
+    box.addEventListener('click', e => {
+      if (e.target.closest('[data-fpx-fechar]')) { box.hidden = true; return; }
+      if (!e.target.closest('[data-fpx-ok]')) return;
+      const marcados = $$('[data-fpx]:checked:not(:disabled)', box).map(c => c.dataset.fpx.split('|'));
+      if (!marcados.length) { toast('Marque pelo menos um item do orçamento.'); return; }
+      f.itens = f.itens.filter(it => cleanSpaces(it.proc) || cleanSpaces(it.dentes) || it.valor != null);
+      marcados.forEach(([oid, i]) => {
+        const o = getOrc(oid), it = o && o.itens[Number(i)];
+        if (!it) return;
+        f.itens.push({ dentes: it.dentes || '', proc: it.proc || '', dentistId: o.dentistId || dPadrao, valor: orcSubtotal(it), orc: o.id, oi: Number(i), op: it.proc || '' });
+      });
+      if (!f.itens.length) f.itens.push({ dentes: '', proc: '', dentistId: dPadrao, valor: null });
+      box.hidden = true; picker = null; mexeu = true; desenhar();
+      toast(`${marcados.length} ${marcados.length === 1 ? 'item entrou' : 'itens entraram'} no atendimento.`);
+    });
+    if (pre && pre.orc && $('#ficPuxar')) abrirPuxar(pre.orc);
+    // Fechar, excluir e salvar
+    const fechar = () => { if (modalGuard && !modalGuard()) return; voltar(); };
+    if ($('#ficBack')) $('#ficBack').onclick = fechar;
+    $('#ficFechar').onclick = fechar;
+    if ($('#ficExcluir')) $('#ficExcluir').onclick = () => { $('#ficExclBox').hidden = false; $('#ficPe').hidden = true; $('#ficMotivo').focus(); };
+    if ($('#ficExclVoltar')) $('#ficExclVoltar').onclick = () => { $('#ficExclBox').hidden = true; $('#ficPe').hidden = false; };
+    if ($('#ficExclOk')) $('#ficExclOk').onclick = () => {
+      const motivo = cleanSpaces($('#ficMotivo').value);
+      if (!motivo) { erro('Escreva o motivo da exclusão.'); return; }
+      if (!allow('pacientes.editar')) return;
+      const x = getFic(f0.id);
+      if (!x) { voltar(); return; }
+      Object.assign(x, { excluidoEm: new Date().toISOString(), excluidoPor: quemSou(), motivo });
+      save();
+      toast('Atendimento excluído. Ficou riscado no histórico do paciente.');
+      modalGuard = null; voltar();
+    };
+    form.onsubmit = e => {
+      e.preventDefault();
+      if (!edita || !allow('pacientes.editar')) return;
+      const itens = [];
+      for (let i = 0; i < f.itens.length; i++) {
+        const it = f.itens[i], proc = cleanSpaces(it.proc), dentes = cleanSpaces(it.dentes);
+        if (!proc && !dentes && it.valor == null) continue;
+        if (!proc) return erro(`Escreva o procedimento da linha ${i + 1}.`);
+        if (!it.dentistId && dents.length) return erro(`Escolha o dentista da linha ${i + 1} (${proc}).`);
+        const novo = { dentes, proc, dentistId: it.dentistId || '', valor: it.valor == null ? null : it.valor };
+        if (it.orc) Object.assign(novo, { orc: it.orc, oi: it.oi, op: it.op || '' });
+        itens.push(novo);
+      }
+      if (!itens.length) return erro('Coloque pelo menos um procedimento.');
+      const data = $('#ficData').value;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return erro('Escolha a data do atendimento.');
+      if (data > todayStr()) return erro('A data do atendimento não pode ser depois de hoje.');
+      const agora = new Date().toISOString();
+      const dados = { patientId: p.id, data, itens, obs: $('#ficObs').value.trim(), apptId: f.apptId || '' };
+      let salvo = f0 ? getFic(f0.id) : null;
+      if (salvo) Object.assign(salvo, dados, { editadoEm: agora, editadoPor: quemSou() });
+      else { salvo = Object.assign({ id: uid(), criadoEm: agora, criadoPor: quemSou() }, dados); ficLista().push(salvo); }
+      save();
+      toast(f0 ? 'Atendimento corrigido.' : `Atendimento salvo na ficha de ${p.name}.`);
+      modalGuard = null; voltar();
+    };
+    modalGuard = () => {
+      if (!mexeu || !document.body.contains(form)) return true;
+      const el = $('#ficErro');
+      el.innerHTML = 'O atendimento tem mudanças que não foram salvas. <button type="button" class="link" id="ficSalvarFechar">Salvar</button> · <button type="button" class="link" id="ficDescartar" style="color:var(--red)">Fechar sem salvar</button>';
+      el.hidden = false;
+      $('#ficSalvarFechar').onclick = () => form.requestSubmit();
+      $('#ficDescartar').onclick = () => { modalGuard = null; voltar(); };
+      el.scrollIntoView({ block: 'nearest' });
+      return false;
+    };
+    if (!phoneMQ.matches && edita && !(pre && pre.orc)) { const d = $('.fic-lin .fic-p', caixa); if (d && !d.value) d.focus(); }
+  }
+  // Anotar na ficha a partir de uma consulta (abre a que já existe, se houver)
+  function ficDaConsulta(a) {
+    if (!a) return;
+    const ja = ficDaConsultaAchar(a);
+    if (ja) { ficAbrir(ja.id, null, null, 'paciente'); return; }
+    if (a.date > todayStr()) { toast('Esta consulta ainda não aconteceu. Anote na ficha no dia do atendimento.'); return; }
+    ficAbrir(null, a.patientId, { data: a.date, dentistas: dentistasDaConsulta(a).length ? dentistasDaConsulta(a) : [a.dentistId], proc: a.typeName || '', apptId: a.id }, 'paciente');
+  }
+
+  // Impressão da ficha (mesmo modelo do orçamento)
+  function ficImprimir(p, op) {
+    if (APP.celular) { toast('No celular não dá para imprimir. Imprima a ficha pelo computador.'); return; }
+    const lista = ficDoPaciente(p.id).filter(ficAtiva).filter(f => (!op.de || f.data >= op.de) && (!op.ate || f.data <= op.ate))
+      .sort((x, y) => String(x.data).localeCompare(String(y.data)) || String(x.criadoEm).localeCompare(String(y.criadoEm)));
+    if (!lista.length) { toast('Nenhum atendimento neste período.'); return false; }
+    const clinica = cleanSpaces(db.settings.clinicName) || cleanSpaces(session && session.clinica && session.clinica.nome) || '';
+    const idade = idadeDe(p.birth), v = !!op.valores;
+    const periodo = op.de || op.ate ? `${op.de ? fmtDMY(op.de) : 'início'} a ${op.ate ? fmtDMY(op.ate) : fmtDMY(todayStr())}` : 'Todos os atendimentos';
+    const linhas = lista.map(f => (f.itens || []).map((it, i) => `<tr><td>${i ? '' : fmtDMY(f.data)}</td><td>${esc(it.dentes || '—')}</td><td>${esc(it.proc)}</td><td>${esc(dentistName(it.dentistId) || '—')}</td>${v ? `<td class="n">${it.valor == null ? '—' : reais(it.valor)}</td>` : ''}</tr>`).join('')
+      + (f.obs ? `<tr class="fpr-obs"><td></td><td colspan="${v ? 4 : 3}"><b>Obs.:</b> ${esc(f.obs).replace(/\n/g, '<br>')}</td></tr>` : '')).join('');
+    const total = lista.reduce((t, f) => t + ficTotal(f), 0);
+    $('#printArea').innerHTML = `<div class="orc-pr">
+      <div class="opr-cab">
+        <div class="opr-cli">${db.settings.logo ? `<img src="${db.settings.logo}" alt="">` : ''}${clinica ? `<b>${esc(clinica)}</b>` : ''}</div>
+        <div class="opr-tit"><h1>Ficha do paciente</h1><div>${esc(periodo)}</div></div>
+      </div>
+      <div class="opr-box"><dl>
+        <dt>Paciente</dt><dd>${esc(p.name)}</dd>
+        <dt>Telefone</dt><dd>${p.phone ? esc(phoneOut(p.phone)) : '—'}</dd>
+        <dt>Nascimento</dt><dd>${p.birth ? fmtDMY(p.birth) + (idade != null ? ` (${idade} anos)` : '') : '—'}</dd>
+        <dt>CPF</dt><dd>${esc(p.cpf || '—')}</dd>
+        ${p.address ? `<dt>Endereço</dt><dd>${esc(p.address)}</dd>` : ''}
+      </dl></div>
+      <table class="opr-tab fic-tab${v ? '' : ' sem-v'}"><thead><tr><th>Data</th><th>Dente(s)</th><th>Procedimento</th><th>Dentista</th>${v ? '<th class="n">Valor</th>' : ''}</tr></thead>
+        <tbody>${linhas}</tbody>
+        ${v ? `<tfoot><tr><td colspan="4">Total</td><td class="n">${reais(total)}</td></tr></tfoot>` : ''}</table>
+      <div class="opr-ass"><div><span></span>Paciente ou responsável</div><div><span></span>Dentista</div></div>
+      <div class="opr-rod">Impresso em ${fmtStamp(new Date().toISOString())}</div>
+    </div>`;
+    window.print();
+    return true;
+  }
+  function ficImprimirEscolher(p) {
+    if (APP.celular) { toast('No celular não dá para imprimir. Imprima a ficha pelo computador.'); return; }
+    openModal(`
+      <div class="modal-head"><div><button type="button" class="link" id="fprBack">‹ ${esc(p.name)}</button><h2>Imprimir ficha</h2></div>${closeX}</div>
+      <form id="fprForm" class="stack" novalidate>
+        <label class="field"><span class="label">Período</span><select id="fprPer"><option value="tudo">Todos os atendimentos</option><option value="datas">Escolher as datas</option></select></label>
+        <div class="two" id="fprDatas" hidden>
+          <label class="field"><span class="label">De</span><input type="date" id="fprDe"></label>
+          <label class="field"><span class="label">Até</span><input type="date" id="fprAte" value="${todayStr()}"></label>
+        </div>
+        <label class="fitrow fic-chk" for="fprVal"><input type="checkbox" id="fprVal" checked><span><b>Imprimir os valores</b><span class="hint">Desmarque para entregar a ficha sem os preços.</span></span></label>
+        <div class="modal-foot"><button type="button" class="btn" id="fprCancel">Cancelar</button><button type="submit" class="btn btn-primary orc-bt-pr">${I.print}Imprimir</button></div>
+      </form>`);
+    $('#fprPer').onchange = e => { $('#fprDatas').hidden = e.target.value !== 'datas'; };
+    $('#fprBack').onclick = $('#fprCancel').onclick = () => openPatientDetail(p.id);
+    $('#fprForm').onsubmit = e => {
+      e.preventDefault();
+      const datas = $('#fprPer').value === 'datas';
+      if (ficImprimir(p, { de: datas ? $('#fprDe').value : '', ate: datas ? $('#fprAte').value : '', valores: $('#fprVal').checked }) !== false) openPatientDetail(p.id);
+    };
+  }
+
+  // Parte "Ficha" no cadastro do paciente (acima de Orçamentos)
+  function ficSecao(p, m) {
+    if (!can('pacientes.ver')) return;
+    const lista = ficDoPaciente(p.id), ativos = lista.filter(ficAtiva), edita = can('pacientes.editar');
+    const sec = document.createElement('section');
+    sec.className = 'fic-sec';
+    sec.innerHTML = `<div class="row-between"><h3>Ficha (${ativos.length})</h3><span class="fic-bts">${!APP.celular && ativos.length ? `<button type="button" class="btn btn-small orc-pr-bt" id="ficPr" title="Imprimir a ficha do paciente">${I.print}<span>Imprimir ficha</span></button>` : ''}${edita ? '<button type="button" class="btn btn-small" id="ficNovo">+ Anotar atendimento</button>' : ''}</span></div>
+      ${lista.length ? `<ul class="orc-lista fic-lista">${lista.map(f => {
+        const ex = !ficAtiva(f), t = ficTotal(f);
+        return `<li class="${ex ? 'fic-li-excl' : ''}"><button type="button" class="orc-item" data-fic="${f.id}">
+            <span class="orc-i1"><b>${fmtDMY(f.data)}</b> · ${esc(nomesJuntos(ficDentistas(f)) || 'sem dentista')}</span>
+            <span class="orc-i2">${esc(ficProcsTxt(f) || '—')}</span>
+            ${ex ? `<span class="orc-i2 fic-mot">Excluído em ${fmtStamp(f.excluidoEm)} · Motivo: ${esc(f.motivo || '—')}</span>` : ''}</button>
+          <span class="orc-i3">${t > 0 ? `<b>${reais(t)}</b>` : ''}${ex ? '<span class="pill st-no_show">Excluído</span>' : ''}</span></li>`;
+      }).join('')}</ul>` : `<p class="muted orc-vazio">Nenhum atendimento anotado ainda.${edita ? ' Toque em “+ Anotar atendimento” depois de cada consulta.' : ''}</p>`}`;
+    const ref = $('.orc-sec', m) || $$('.row-between', m).find(x => /Consultas/.test(x.textContent));
+    if (ref) m.insertBefore(sec, ref); else m.appendChild(sec);
+    if ($('#ficNovo', sec)) $('#ficNovo', sec).onclick = () => ficAbrir(null, p.id, null, 'paciente');
+    if ($('#ficPr', sec)) $('#ficPr', sec).onclick = () => ficImprimirEscolher(p);
+    sec.addEventListener('click', e => { const a = e.target.closest('[data-fic]'); if (a) ficAbrir(a.dataset.fic, null, null, 'paciente'); });
+  }
+
+  // ===== 3) Marketing =====
+  const mkContLista = () => { if (!Array.isArray(db.mkContatos)) db.mkContatos = []; return db.mkContatos; };
+  const mkModMapa = () => { if (!db.mkModelos || typeof db.mkModelos !== 'object' || Array.isArray(db.mkModelos)) db.mkModelos = {}; return db.mkModelos; };
+  const MK_SAIR = 'Se não quiser mais receber, é só responder SAIR.';
+  const MK_TAGS = '{nome}, {procedimento}, {valor}, {dentista}, {ultima} e {equipe}';
+  const mkProcLimpeza = () => db.types.find(t => /limpeza|profilax/i.test(norm(t))) || '';
+  const MK_ATALHOS = [
+    { id: 'aberto', nome: 'Orçamentos em aberto', sub: 'Em aberto há mais de 7 dias', f: () => ({ orcSit: 'aberto', orcDias: 7 }),
+      texto: 'Olá, {nome}! Tudo bem? Seu orçamento de {procedimento} continua disponível. Quer marcar um horário para começar o tratamento? É só responder esta mensagem. {equipe}.' },
+    { id: 'recusado', nome: 'Orçamentos não aprovados', sub: 'Nos últimos 6 meses', f: () => ({ orcSit: 'recusado', orcDe: mkMesesAtras(6) }),
+      texto: 'Olá, {nome}! Tudo bem? Lembramos do seu orçamento de {procedimento}. Se quiser conversar sobre valores ou formas de pagamento, é só responder esta mensagem. {equipe}.' },
+    { id: 'metade', nome: 'Tratamento pela metade', sub: 'Aprovado, com itens que faltam fazer', f: () => ({ orcSit: 'aprovado', orcPendente: true }),
+      texto: 'Olá, {nome}! Seu tratamento ainda tem etapas para fazer: {procedimento}. Quer marcar o próximo horário? {equipe}.' },
+    { id: 'retorno', nome: 'Retorno de procedimento', sub: 'Feito há mais de 6 meses', f: () => ({ ficProc: mkProcLimpeza(), ficMeses: 6, marcada: 'sem' }),
+      texto: 'Olá, {nome}! Já faz um tempo desde o seu último atendimento de {procedimento}. Que tal marcar um retorno? É só responder esta mensagem. {equipe}.' },
+    { id: 'sumidos', nome: 'Sumidos', sub: 'Sem vir há 6 meses e sem consulta marcada', f: () => ({ ultMeses: 6, marcada: 'sem' }),
+      texto: 'Olá, {nome}! Sentimos sua falta. Sua última visita foi em {ultima}. Quer marcar uma avaliação? {equipe}.' },
+    { id: 'top', nome: 'Quem mais fez', sub: 'Maior total feito na ficha', f: () => ({ ficMin: 1 }), ordem: 'total',
+      texto: 'Olá, {nome}! Obrigado pela confiança no nosso trabalho. Se puder indicar a clínica para alguém, ficaremos muito felizes. {equipe}.' },
+    { id: 'aniv', nome: 'Aniversariantes do mês', sub: '', f: () => ({ mesAniv: Number(todayStr().slice(5, 7)) }),
+      texto: 'Olá, {nome}! A equipe deseja um feliz aniversário, com muita saúde e muitos sorrisos! {equipe}.' }
+  ];
+  const mkTextoPronto = at => `${at ? at.texto : 'Olá, {nome}! Tudo bem? {equipe}.'}\n${MK_SAIR}`;
+  const MK_VAZIO = () => ({ orcSit: '', orcProc: '', orcDe: '', orcAte: '', orcMin: null, orcMax: null, orcDias: null, orcPendente: false,
+    ficProc: '', ficDe: '', ficAte: '', ficMin: null, ficMax: null, ficMeses: null,
+    ultMeses: null, marcada: '', faltas: null, dent: '',
+    mesAniv: '', idadeDe: null, idadeAte: null, cadDe: '', cadAte: '', semContato: null, soWhats: false });
+  const MK_REAIS = ['orcMin', 'orcMax', 'ficMin', 'ficMax'];
+  const mkYmd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  function mkMesesAtras(n) { const d = parseDate(todayStr()); d.setMonth(d.getMonth() - n); return mkYmd(d); }
+  function mkJuntar(l) { const u = l.filter((v, i) => v && l.findIndex(x => norm(x) === norm(v)) === i); return u.length <= 1 ? (u[0] || '') : u.slice(0, -1).join(', ') + ' e ' + u[u.length - 1]; }
+  let mk = null;   // o que estava aberto (volta igual ao reabrir enquanto o programa estiver aberto)
+
+  // Dados de cada paciente para os filtros
+  function mkIndice() {
+    const ix = new Map();
+    const pega = id => { let x = ix.get(id); if (!x) { x = { aps: [], orcs: [], fics: [], cont: [] }; ix.set(id, x); } return x; };
+    db.appointments.forEach(a => { if (a.status !== 'deleted' && a.patientId) pega(a.patientId).aps.push(a); });
+    orcsDb().forEach(o => { if (o && o.patientId) pega(o.patientId).orcs.push(o); });
+    ficsDb().forEach(f => { if (ficAtiva(f) && f.patientId) pega(f.patientId).fics.push(f); });
+    mkContDb().forEach(c => { if (c && c.patientId) pega(c.patientId).cont.push(c); });
+    return ix;
+  }
+  const MK_VAZIO_IX = { aps: [], orcs: [], fics: [], cont: [] };
+  // Uma linha da lista (ou null quando o paciente não passa nos filtros)
+  function mkLinha(p, x, f, hoje) {
+    const temOrc = !!(f.orcSit && f.orcSit !== 'sem') || !!f.orcProc || !!f.orcDe || !!f.orcAte || f.orcMin != null || f.orcMax != null || f.orcDias != null || f.orcPendente;
+    let orcAchados = x.orcs;
+    if (f.orcSit === 'sem') { if (x.orcs.length) return null; }
+    if (temOrc) {
+      const limite = f.orcDias != null ? addDays(hoje, -f.orcDias) : '';
+      orcAchados = x.orcs.filter(o => {
+        if (f.orcSit && f.orcSit !== 'sem' && (o.situacao || 'aberto') !== f.orcSit) return false;
+        if (f.orcProc && !(o.itens || []).some(it => norm(it.proc || '').includes(norm(f.orcProc)))) return false;
+        if (f.orcDe && String(o.data || '') < f.orcDe) return false;
+        if (f.orcAte && String(o.data || '') > f.orcAte) return false;
+        const t = orcTotal(o);
+        if (f.orcMin != null && t < f.orcMin) return false;
+        if (f.orcMax != null && t > f.orcMax) return false;
+        if (limite && String(o.data || '') > limite) return false;
+        if (f.orcPendente && !orcFeitosDe(o, x.fics).some(v => !v)) return false;
+        return true;
+      });
+      if (!orcAchados.length) return null;
+    }
+    // Procedimentos feitos: itens da ficha e consultas com Veio
+    const feitos = [];
+    x.fics.forEach(fc => (fc.itens || []).forEach(it => feitos.push({ data: fc.data, proc: it.proc || '', dent: it.dentistId, valor: Number(it.valor) || 0 })));
+    x.aps.forEach(a => { if (a.status === 'arrived') feitos.push({ data: a.date, proc: a.typeName || '', dent: a.dentistId, valor: 0 }); });
+    const temFic = !!f.ficProc || !!f.ficDe || !!f.ficAte || f.ficMeses != null;
+    let ficAchados = feitos;
+    if (temFic) {
+      ficAchados = feitos.filter(y => (!f.ficProc || norm(y.proc).includes(norm(f.ficProc))) && (!f.ficDe || y.data >= f.ficDe) && (!f.ficAte || y.data <= f.ficAte));
+      if (!ficAchados.length) return null;
+      if (f.ficMeses != null) { const ult = ficAchados.reduce((m, y) => y.data > m ? y.data : m, ''); if (ult > mkMesesAtras(f.ficMeses)) return null; }
+    }
+    const totalFic = x.fics.reduce((t, fc) => t + ficTotal(fc), 0);
+    const totalAchado = temFic ? ficAchados.reduce((t, y) => t + y.valor, 0) : totalFic;
+    if (f.ficMin != null && totalAchado < f.ficMin) return null;
+    if (f.ficMax != null && totalAchado > f.ficMax) return null;
+    // Consultas
+    const ultima = feitos.reduce((m, y) => y.data > m ? y.data : m, '');
+    if (f.ultMeses != null && (!ultima || ultima > mkMesesAtras(f.ultMeses))) return null;
+    const futura = x.aps.some(a => a.status === 'scheduled' && a.date >= hoje);
+    if (f.marcada === 'com' && !futura) return null;
+    if (f.marcada === 'sem' && futura) return null;
+    const faltas = x.aps.filter(a => a.status === 'no_show').length;
+    if (f.faltas != null && faltas < f.faltas) return null;
+    const dents = [];
+    x.aps.forEach(a => { if (a.dentistId && !dents.includes(a.dentistId)) dents.push(a.dentistId); });
+    x.fics.forEach(fc => (fc.itens || []).forEach(it => { if (it.dentistId && !dents.includes(it.dentistId)) dents.push(it.dentistId); }));
+    if (f.dent && !dents.includes(f.dent)) return null;
+    // Cadastro e contato
+    if (f.mesAniv && !(/^\d{4}-\d{2}-\d{2}$/.test(p.birth || '') && Number(p.birth.slice(5, 7)) === Number(f.mesAniv))) return null;
+    const idade = idadeDe(p.birth);
+    if (f.idadeDe != null && (idade == null || idade < f.idadeDe)) return null;
+    if (f.idadeAte != null && (idade == null || idade > f.idadeAte)) return null;
+    const cad = p.createdAt ? mkYmd(new Date(p.createdAt)) : '';
+    if (f.cadDe && (!cad || cad < f.cadDe)) return null;
+    if (f.cadAte && (!cad || cad > f.cadAte)) return null;
+    const wa = waPhone(p.phone);
+    if (f.soWhats && !wa) return null;
+    const ultCont = x.cont.reduce((m, c) => String(c.em || '') > m ? String(c.em) : m, '');
+    if (f.semContato != null && ultCont && mkYmd(new Date(ultCont)) > addDays(hoje, -f.semContato)) return null;
+    // O que vai nas marcas da mensagem
+    const orc = (temOrc ? orcAchados : x.orcs).slice().sort((a, b) => String(b.data || '').localeCompare(String(a.data || '')))[0] || null;
+    let proc = '';
+    if (orc && temOrc) {
+      const fe = f.orcPendente ? orcFeitosDe(orc, x.fics) : [];
+      proc = mkJuntar((orc.itens || []).filter((it, i) => !fe[i]).map(it => it.proc));
+    } else if (temFic) proc = ficAchados.slice().sort((a, b) => b.data.localeCompare(a.data))[0].proc;
+    else if (orc) proc = mkJuntar((orc.itens || []).map(it => it.proc));
+    const ultAp = x.aps.filter(a => a.status === 'arrived' || a.status === 'scheduled').sort((a, b) => (b.date + b.start).localeCompare(a.date + a.start))[0];
+    return { p, wa, idade, ultima, dents, orc, orcValor: orc ? orcTotal(orc) : null, total: totalFic, ultCont, faltas, proc,
+      dentRef: (orc && temOrc && orc.dentistId) || (ultAp && ultAp.dentistId) || dents[0] || '' };
+  }
+  const MK_ORDEM = {
+    nome: (a, b) => byName(a.p, b.p),
+    idade: (a, b) => (b.idade == null ? -1 : b.idade) - (a.idade == null ? -1 : a.idade) || byName(a.p, b.p),
+    ultima: (a, b) => String(b.ultima).localeCompare(String(a.ultima)) || byName(a.p, b.p),
+    orc: (a, b) => (b.orcValor || 0) - (a.orcValor || 0) || byName(a.p, b.p),
+    total: (a, b) => b.total - a.total || byName(a.p, b.p),
+    contato: (a, b) => String(b.ultCont).localeCompare(String(a.ultCont)) || byName(a.p, b.p)
+  };
+  function mkCalcular() {
+    const ix = mkIndice(), hoje = todayStr(), out = [];
+    db.patients.forEach(p => { const r = mkLinha(p, ix.get(p.id) || MK_VAZIO_IX, mk.f, hoje); if (r) out.push(r); });
+    return out.sort(MK_ORDEM[mk.ordem] || MK_ORDEM.nome);
+  }
+  const mkNFiltros = f => { const v = MK_VAZIO(); return Object.keys(v).filter(k => f[k] !== v[k] && f[k] !== '' && f[k] != null).length; };
+  function mkPreencher(texto, r) {
+    const d = r.dentRef ? getDentist(r.dentRef) : null;
+    const v = { nome: cleanSpaces(r.p.name).split(' ')[0], procedimento: r.proc || 'tratamento', valor: r.orcValor != null ? reais(r.orcValor) : (r.total ? reais(r.total) : ''),
+      dentista: d ? withName(d.name) : '', ultima: r.ultima ? fmtDMY(r.ultima) : '', equipe: gmTeam() };
+    return String(texto).replace(/\{(nome|procedimento|valor|dentista|ultima|última|equipe)\}/gi, (x, k) => v[norm(k)]);
+  }
+  const mkPodeUsar = () => can('confirmar') && can('pacientes.ver');
+  const mkSitTxt = o => o ? orcSit(o.situacao)[1] : '';
+
+  // Janela do Marketing: 1) lista com atalhos e filtros  2) mensagens no WhatsApp
+  function mkAbrir(atalho) {
+    if (!mkPodeUsar()) { toast('Seu usuário não tem permissão para isso.'); return; }
+    closeMenu(); closeBaseMenu();
+    if (!mk) mk = { f: MK_VAZIO(), at: '', ordem: 'nome', texto: mkTextoPronto(null), modelo: '', marcados: null, mostrar: 200, abertos: new Map(), pulados: new Set(), filtrosAbertos: false };
+    if (typeof atalho === 'string') mkAtalho(atalho);
+    openModal(`
+      <div class="modal-head"><div><div class="eyebrow">Pacientes · uma conversa por vez · quem envia é a recepção</div><h2>Marketing</h2></div>${closeX}</div>
+      <div id="mkVista" class="mk"></div>`, true);
+    mkLista();
+  }
+  function mkAtalho(id) {
+    const at = MK_ATALHOS.find(a => a.id === id);
+    if (!at) return;
+    mk.f = Object.assign(MK_VAZIO(), at.f());
+    mk.at = id; mk.ordem = at.ordem || 'nome';
+    mk.texto = mkTextoPronto(at); mk.modelo = 'at:' + id;
+    mk.marcados = null; mk.mostrar = 200; mk.abertos = new Map(); mk.pulados = new Set();
+  }
+  const mkCampoNum = (k, rot, ph, max) => `<label class="field mk-num"><span class="label">${rot}</span><input type="number" min="0" max="${max || 9999}" inputmode="numeric" data-mk="${k}" value="${mk.f[k] == null ? '' : mk.f[k]}" placeholder="${ph || ''}"></label>`;
+  const mkCampoReais = (k, rot) => `<label class="field mk-num"><span class="label">${rot}</span><input inputmode="decimal" data-mk="${k}" data-reais="1" value="${mk.f[k] == null ? '' : esc(valorCampo(mk.f[k]))}" placeholder="0,00"></label>`;
+  const mkCampoData = (k, rot) => `<label class="field"><span class="label">${rot}</span><input type="date" data-mk="${k}" value="${esc(mk.f[k] || '')}"></label>`;
+  const mkCampoSel = (k, rot, ops) => `<label class="field"><span class="label">${rot}</span><select data-mk="${k}">${ops.map(([v, t]) => `<option value="${v}"${String(mk.f[k]) === String(v) ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
+  function mkLista() {
+    const caixa = $('#mkVista');
+    if (!caixa) return;
+    const f = mk.f, procs = ficProcs();
+    caixa.innerHTML = `
+      <div class="mk-atalhos" role="group" aria-label="Atalhos">${MK_ATALHOS.map(a => `<button type="button" class="mk-at" data-mkat="${a.id}" aria-pressed="${mk.at === a.id}"><b>${esc(a.nome)}</b>${a.sub ? `<small>${esc(a.sub)}</small>` : ''}</button>`).join('')}</div>
+      <details class="mk-filtros" id="mkFiltros"${mk.filtrosAbertos ? ' open' : ''}><summary>Filtros <span class="mk-nf" id="mkNF"></span></summary>
+        <datalist id="mkProcs">${procs.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+        <div class="mk-grupos">
+          <fieldset class="mk-g"><legend>Orçamento</legend>
+            ${mkCampoSel('orcSit', 'Situação', [['', 'Qualquer'], ['aberto', 'Em aberto'], ['aprovado', 'Aprovado'], ['recusado', 'Não aprovado'], ['sem', 'Sem orçamento']])}
+            <label class="field"><span class="label">Procedimento no orçamento</span><input list="mkProcs" data-mk="orcProc" value="${esc(f.orcProc)}" placeholder="Ex.: Implante"></label>
+            <div class="mk-par">${mkCampoData('orcDe', 'Feito de')}${mkCampoData('orcAte', 'Até')}</div>
+            <div class="mk-par">${mkCampoReais('orcMin', 'Valor de (R$)')}${mkCampoReais('orcMax', 'Até (R$)')}</div>
+            ${mkCampoNum('orcDias', 'Feito há mais de (dias)', 'Ex.: 7', 3650)}
+            <label class="mk-chk"><input type="checkbox" data-mk="orcPendente"${f.orcPendente ? ' checked' : ''}> Com itens que faltam fazer</label>
+          </fieldset>
+          <fieldset class="mk-g"><legend>Procedimentos feitos</legend>
+            <label class="field"><span class="label">Procedimento</span><input list="mkProcs" data-mk="ficProc" value="${esc(f.ficProc)}" placeholder="Ex.: Limpeza"></label>
+            <div class="mk-par">${mkCampoData('ficDe', 'Feito de')}${mkCampoData('ficAte', 'Até')}</div>
+            ${mkCampoNum('ficMeses', 'Último há mais de (meses)', 'Ex.: 6', 600)}
+            <div class="mk-par">${mkCampoReais('ficMin', 'Total feito de (R$)')}${mkCampoReais('ficMax', 'Até (R$)')}</div>
+            <p class="hint mk-nota">Conta a ficha e as consultas marcadas como Veio. Os valores vêm da ficha.</p>
+          </fieldset>
+          <fieldset class="mk-g"><legend>Consultas</legend>
+            ${mkCampoNum('ultMeses', 'Última vinda há mais de (meses)', 'Ex.: 6', 600)}
+            ${mkCampoSel('marcada', 'Consulta marcada', [['', 'Tanto faz'], ['com', 'Com consulta marcada'], ['sem', 'Sem consulta marcada']])}
+            ${mkCampoNum('faltas', 'Faltas (no mínimo)', 'Ex.: 2', 999)}
+            ${mkCampoSel('dent', 'Dentista', [['', 'Todos']].concat(db.dentists.map(d => [d.id, d.name])))}
+          </fieldset>
+          <fieldset class="mk-g"><legend>Cadastro e contato</legend>
+            ${mkCampoSel('mesAniv', 'Aniversário no mês', [['', 'Qualquer']].concat(MONTHS.map((m, i) => [i + 1, cap(m)])))}
+            <div class="mk-par">${mkCampoNum('idadeDe', 'Idade de', '', 130)}${mkCampoNum('idadeAte', 'Até', '', 130)}</div>
+            <div class="mk-par">${mkCampoData('cadDe', 'Cadastrado de')}${mkCampoData('cadAte', 'Até')}</div>
+            ${mkCampoNum('semContato', 'Sem mensagem de marketing há (dias)', 'Ex.: 30', 3650)}
+            <label class="mk-chk"><input type="checkbox" data-mk="soWhats"${f.soWhats ? ' checked' : ''}> Só quem tem WhatsApp</label>
+          </fieldset>
+        </div>
+        <div class="mk-limpar"><button type="button" class="link small" id="mkLimpar">Limpar filtros</button></div>
+      </details>
+      <div class="mk-bar"><span id="mkConta" class="mk-conta" aria-live="polite"></span>
+        <span class="mk-bar-bts"><button type="button" class="btn btn-small" id="mkTodos">Marcar todos</button><button type="button" class="btn btn-small" id="mkNenhum">Desmarcar</button>
+          ${souAdm() ? `<button type="button" class="btn btn-small mk-bt-ic" id="mkPlanilha">${I.download}Baixar planilha</button>` : ''}
+          <button type="button" class="btn btn-primary btn-small mk-bt-ic" id="mkWhats">${I.chat}Mandar WhatsApp</button></span></div>
+      <div class="mk-tab-wrap"><table class="mk-tab"><thead><tr><th class="mk-c0"><input type="checkbox" id="mkCbTodos" aria-label="Marcar todos"></th>
+        ${[['nome', 'Paciente'], ['idade', 'Idade'], ['ultima', 'Última vinda'], ['', 'Dentista(s)'], ['orc', 'Orçamento'], ['total', 'Total feito'], ['contato', 'Último contato']]
+          .map(([k, t]) => k ? `<th><button type="button" class="mk-ord" data-ord="${k}" aria-pressed="${mk.ordem === k}">${t}${mk.ordem === k ? ' ▾' : ''}</button></th>` : `<th>${t}</th>`).join('')}</tr></thead>
+        <tbody id="mkCorpo"></tbody></table></div>
+      <div id="mkMais" class="mk-mais"></div>`;
+    let linhas = [];
+    const corpo = $('#mkCorpo');
+    const contar = () => {
+      const n = linhas.filter(r => mk.marcados.has(r.p.id)).length;
+      $('#mkConta').innerHTML = linhas.length ? `<b>${linhas.length.toLocaleString('pt-BR')}</b> ${linhas.length === 1 ? 'paciente' : 'pacientes'} · <b>${n.toLocaleString('pt-BR')}</b> ${n === 1 ? 'marcado' : 'marcados'}` : 'Nenhum paciente com estes filtros.';
+      const cb = $('#mkCbTodos');
+      cb.checked = !!linhas.length && n === linhas.length; cb.indeterminate = n > 0 && n < linhas.length;
+      $('#mkWhats').disabled = !n;
+      if ($('#mkPlanilha')) $('#mkPlanilha').disabled = !n;
+      const nf = mkNFiltros(mk.f);
+      $('#mkNF').textContent = nf ? `(${nf} ${nf === 1 ? 'ligado' : 'ligados'})` : '';
+    };
+    const linhaHtml = r => {
+      const id = r.p.id;
+      return `<tr class="${r.p.semMarketing ? 'mk-sem' : ''}"><td class="mk-c0"><input type="checkbox" data-mkcb="${id}"${mk.marcados.has(id) ? ' checked' : ''} aria-label="Marcar ${esc(r.p.name)}"></td>
+        <td class="mk-cp" data-l="Paciente"><button type="button" class="mk-nome" data-mkpac="${id}">${esc(r.p.name)}</button><small>${r.p.phone ? esc(phoneOut(r.p.phone)) : 'sem telefone'}${r.p.semMarketing ? ' · <span class="mk-tag">Não quer mensagens</span>' : ''}</small></td>
+        <td data-l="Idade">${r.idade == null ? '—' : r.idade}</td>
+        <td data-l="Última vinda">${r.ultima ? fmtDMY(r.ultima) : '—'}</td>
+        <td data-l="Dentista(s)">${esc(nomesJuntos(r.dents.slice().sort((a, b) => ordemDent(a) - ordemDent(b))) || '—')}</td>
+        <td data-l="Orçamento">${r.orc ? `${esc(mkSitTxt(r.orc))} · <b>${reais(r.orcValor)}</b>` : '—'}</td>
+        <td data-l="Total feito">${r.total ? `<b>${reais(r.total)}</b>` : '—'}</td>
+        <td data-l="Último contato">${r.ultCont ? fmtStamp(r.ultCont).slice(0, 10) : '—'}</td></tr>`;
+    };
+    const desenharLinhas = () => {
+      corpo.innerHTML = linhas.slice(0, mk.mostrar).map(linhaHtml).join('');
+      const resta = linhas.length - mk.mostrar;
+      $('#mkMais').innerHTML = resta > 0 ? `<button type="button" class="btn btn-small" id="mkMaisBt">Mostrar mais ${Math.min(resta, 200)} (faltam ${resta.toLocaleString('pt-BR')})</button>` : '';
+      if ($('#mkMaisBt')) $('#mkMaisBt').onclick = () => { mk.mostrar += 200; desenharLinhas(); };
+      contar();
+    };
+    const recalcular = manterMarcados => {
+      linhas = mkCalcular();
+      const ids = new Set(linhas.map(r => r.p.id));
+      if (!manterMarcados || !mk.marcados) mk.marcados = new Set(ids);
+      else mk.marcados = new Set([...mk.marcados].filter(id => ids.has(id)));
+      mk.linhas = linhas;
+      desenharLinhas();
+    };
+    recalcular(!!mk.marcados);
+    // Atalhos
+    $('.mk-atalhos', caixa).onclick = e => {
+      const b = e.target.closest('[data-mkat]');
+      if (!b) return;
+      if (mk.at === b.dataset.mkat) { mk.at = ''; mk.f = MK_VAZIO(); mk.ordem = 'nome'; mk.texto = mkTextoPronto(null); mk.modelo = ''; mk.marcados = null; }
+      else mkAtalho(b.dataset.mkat);
+      mkLista();
+    };
+    // Filtros: cada mudança refaz a lista
+    let tmr = null;
+    const lerCampo = el => {
+      const k = el.dataset.mk;
+      if (el.type === 'checkbox') mk.f[k] = el.checked;
+      else if (el.dataset.reais) mk.f[k] = lerReais(el.value);
+      else if (el.type === 'number') { const n = Math.floor(Number(el.value)); mk.f[k] = el.value === '' || !Number.isFinite(n) || n < 0 ? null : n; }
+      else mk.f[k] = el.value;
+      mk.at = '';
+      $$('[data-mkat]', caixa).forEach(b => b.setAttribute('aria-pressed', 'false'));
+    };
+    const filtros = $('#mkFiltros');
+    filtros.addEventListener('input', e => {
+      const el = e.target.closest('[data-mk]');
+      if (!el) return;
+      lerCampo(el);
+      clearTimeout(tmr);
+      tmr = setTimeout(() => { mk.mostrar = 200; recalcular(false); }, el.tagName === 'INPUT' && !['checkbox', 'date'].includes(el.type) ? 300 : 0);
+    });
+    filtros.addEventListener('change', e => { const el = e.target.closest('[data-mk]'); if (el && el.tagName === 'SELECT') { lerCampo(el); mk.mostrar = 200; recalcular(false); } });
+    filtros.addEventListener('focusout', e => { const el = e.target.closest('[data-reais]'); if (el && mk.f[el.dataset.mk] != null) el.value = valorCampo(mk.f[el.dataset.mk]); });
+    filtros.addEventListener('toggle', () => { mk.filtrosAbertos = filtros.open; });
+    $('#mkLimpar').onclick = () => { mk.f = MK_VAZIO(); mk.at = ''; mk.ordem = 'nome'; mk.marcados = null; mkLista(); };
+    // Ordem e marcação
+    $('.mk-tab thead', caixa).onclick = e => { const b = e.target.closest('[data-ord]'); if (b) { mk.ordem = b.dataset.ord; mkLista(); } };
+    $('#mkCbTodos').onchange = e => { mk.marcados = e.target.checked ? new Set(linhas.map(r => r.p.id)) : new Set(); desenharLinhas(); };
+    $('#mkTodos').onclick = () => { mk.marcados = new Set(linhas.map(r => r.p.id)); desenharLinhas(); };
+    $('#mkNenhum').onclick = () => { mk.marcados = new Set(); desenharLinhas(); };
+    corpo.addEventListener('change', e => {
+      const cb = e.target.closest('[data-mkcb]');
+      if (!cb) return;
+      if (cb.checked) mk.marcados.add(cb.dataset.mkcb); else mk.marcados.delete(cb.dataset.mkcb);
+      contar();
+    });
+    corpo.addEventListener('click', e => {
+      const b = e.target.closest('[data-mkpac]');
+      if (!b) return;
+      openPatientDetail(b.dataset.mkpac);
+      const v = $('#pdBack');
+      if (v) { v.textContent = '‹ Marketing'; v.onclick = () => mkAbrir(); }
+    });
+    if ($('#mkPlanilha')) $('#mkPlanilha').onclick = () => mkPlanilha(linhas.filter(r => mk.marcados.has(r.p.id)));
+    $('#mkWhats').onclick = () => { mk.abertos = new Map(); mk.pulados = new Set(); mkEnviar(); };
+  }
+
+  // Mensagens no WhatsApp, uma por vez (como a Mensagem para grupo)
+  const mkModelos = () => {
+    const prontos = MK_ATALHOS.map(a => ({ id: 'at:' + a.id, nome: a.nome, texto: mkTextoPronto(a) }));
+    const daClinica = Object.values(mkModMapa()).filter(x => x && x.id && x.texto).sort((x, y) => String(x.nome).localeCompare(String(y.nome), 'pt-BR')).map(x => ({ id: 'c:' + x.id, nome: x.nome, texto: x.texto }));
+    return { prontos, daClinica };
+  };
+  function mkEnviar() {
+    const caixa = $('#mkVista');
+    if (!caixa) return;
+    const lista = (mk.linhas || []).filter(r => mk.marcados.has(r.p.id));
+    const campanha = mk.at ? (MK_ATALHOS.find(a => a.id === mk.at) || {}).nome : 'Filtros do Marketing';
+    const { prontos, daClinica } = mkModelos();
+    const pode = r => !!r.wa && !r.p.semMarketing;
+    caixa.innerHTML = `
+      <button type="button" class="link" id="mkVoltar">‹ Voltar para a lista</button>
+      <div class="mk-msg">
+        <label class="field"><span class="label">Texto pronto</span><select id="mkModelo"><option value="">Escrever o meu</option>
+          <optgroup label="Prontos">${prontos.map(m => `<option value="${m.id}"${mk.modelo === m.id ? ' selected' : ''}>${esc(m.nome)}</option>`).join('')}</optgroup>
+          ${daClinica.length ? `<optgroup label="Da clínica">${daClinica.map(m => `<option value="${m.id}"${mk.modelo === m.id ? ' selected' : ''}>${esc(m.nome)}</option>`).join('')}</optgroup>` : ''}</select></label>
+        <label class="field"><span class="label">Mensagem (pode editar)</span><textarea id="mkTexto" rows="5">${esc(mk.texto)}</textarea></label>
+        <p class="hint mk-tags">Troca sozinho no texto: ${MK_TAGS}. <button type="button" class="link small" id="mkSalvarMod">Salvar como modelo</button>${mk.modelo.startsWith('c:') ? ' · <button type="button" class="link small" id="mkApagarMod" style="color:var(--red)">Apagar este modelo</button>' : ''}</p>
+        <div class="mk-salvar" id="mkSalvarBox" hidden><label class="field"><span class="label">Nome do modelo</span><input id="mkModNome" maxlength="60" placeholder="Ex.: Promoção de clareamento"></label><button type="button" class="btn btn-small btn-primary" id="mkModOk">Salvar</button></div>
+      </div>
+      <div class="cf-bar"><span id="mkEnvConta" class="muted small"></span><button type="button" class="btn btn-primary" id="mkProx">Começar</button></div>
+      <div id="mkEnvLista" class="cflist"></div>
+      <p class="hint" style="margin-top:10px">Cada clique abre uma conversa do WhatsApp com a mensagem pronta. Nada é enviado sozinho. Mande aos poucos e só para quem já é paciente.</p>`;
+    const desenhar = () => {
+      const nAb = lista.filter(r => mk.abertos.has(r.p.id)).length, nPu = lista.filter(r => mk.pulados.has(r.p.id)).length;
+      const pend = lista.filter(r => pode(r) && !mk.abertos.has(r.p.id) && !mk.pulados.has(r.p.id)).length;
+      const nFora = lista.filter(r => !pode(r)).length;
+      $('#mkEnvLista').innerHTML = lista.length ? lista.map(r => {
+        const id = r.p.id, ab = mk.abertos.has(id), pu = mk.pulados.has(id), ok = pode(r);
+        const motivo = [r.orc ? `Orçamento ${mkSitTxt(r.orc).toLowerCase()} · ${reais(r.orcValor)}` : '', r.ultima ? `Última vinda ${fmtDMY(r.ultima)}` : 'Ainda não veio', r.ultCont ? `Último contato ${fmtStamp(r.ultCont).slice(0, 10)}` : ''].filter(Boolean).join(' · ');
+        return `<div class="cfrow gm${ab ? ' done' : ''}${pu || !ok ? ' skipped' : ''}">
+          <div><div><b>${esc(r.p.name)}</b> · <span class="nowrap">${r.p.phone ? esc(phoneOut(r.p.phone)) : '<span class="muted">sem telefone</span>'}</span></div>
+            <div class="gm-reason">${esc(motivo)}</div>
+            ${ok ? `<div class="cf-msg">${esc(mkPreencher(mk.texto, r))}</div>` : ''}
+            ${r.p.semMarketing ? '<div class="cf-warn">Pediu para não receber mensagens de marketing.</div>' : !r.wa ? '<div class="cf-warn">Telefone incompleto: confira o cadastro do paciente.</div>' : ''}</div>
+          <div class="cf-side">${ab ? `<span class="pill st-arrived">Aberta às ${fmtStamp(mk.abertos.get(id)).slice(11)}</span>` : ''}${pu ? '<span class="pill st-late">Pulado</span>' : ''}
+            ${!ok ? (r.p.semMarketing && can('pacientes.editar') ? `<button type="button" class="btn btn-small" data-mksem="${id}" data-v="0">Pode receber</button>` : '')
+              : pu ? `<button type="button" class="btn btn-small" data-mkvolta="${id}">Voltar para a lista</button>`
+              : `<button type="button" class="btn btn-small" data-mkab="${id}">${ab ? 'Abrir de novo' : 'Abrir WhatsApp'}</button>${ab ? '' : `<button type="button" class="btn btn-small" data-mkpula="${id}">Pular</button>`}
+                 ${can('pacientes.editar') ? `<button type="button" class="link small mk-nq" data-mksem="${id}" data-v="1">Não quer receber</button>` : ''}`}</div>
+        </div>`;
+      }).join('') : '<p class="muted">Nenhum paciente marcado.</p>';
+      $('#mkEnvConta').textContent = `${plural(lista.length, 'paciente', 'pacientes')} · ${plural(nAb, 'mensagem aberta', 'mensagens abertas')}${nPu ? ` · ${plural(nPu, 'pulado', 'pulados')}` : ''}${nFora ? ` · ${nFora} sem WhatsApp ou sem querer receber` : ''}`;
+      const bt = $('#mkProx');
+      bt.disabled = !pend;
+      bt.textContent = pend ? (nAb ? `Abrir próxima (${nAb + 1} de ${lista.filter(pode).length - nPu})` : `Começar (${plural(pend, 'mensagem', 'mensagens')})`) : (lista.length ? 'Todas as mensagens abertas' : 'Começar');
+    };
+    const abrir = r => {
+      if (!r || !pode(r)) return;
+      if (!cleanSpaces(mk.texto)) { toast('Escreva a mensagem antes de abrir o WhatsApp.'); return; }
+      openWa(r.wa, mkPreencher(mk.texto, r));
+      const em = new Date().toISOString();
+      mk.abertos.set(r.p.id, em); mk.pulados.delete(r.p.id);
+      mkContLista().push({ id: uid(), patientId: r.p.id, em, por: quemSou(), campanha });
+      r.ultCont = em;
+      save();
+      desenhar();
+    };
+    $('#mkVoltar').onclick = () => mkLista();
+    $('#mkTexto').oninput = e => { mk.texto = e.target.value; desenhar(); };
+    $('#mkModelo').onchange = e => {
+      const todos = prontos.concat(daClinica), m = todos.find(x => x.id === e.target.value);
+      mk.modelo = e.target.value;
+      if (m) { mk.texto = m.texto; }
+      mkEnviar();
+    };
+    $('#mkSalvarMod').onclick = () => { const b = $('#mkSalvarBox'); b.hidden = !b.hidden; if (!b.hidden) $('#mkModNome').focus(); };
+    $('#mkModOk').onclick = () => {
+      const nome = cleanSpaces($('#mkModNome').value);
+      if (!nome) { toast('Escreva o nome do modelo.'); return; }
+      if (!cleanSpaces(mk.texto)) { toast('A mensagem está vazia.'); return; }
+      const mapa = mkModMapa(), igual = Object.values(mapa).find(x => x && norm(x.nome) === norm(nome));
+      const id = igual ? igual.id : uid();
+      mapa[id] = { id, nome, texto: mk.texto, em: new Date().toISOString(), por: quemSou() };
+      mk.modelo = 'c:' + id;
+      save();
+      toast(`Modelo “${nome}” salvo.`);
+      mkEnviar();
+    };
+    if ($('#mkApagarMod')) $('#mkApagarMod').onclick = e => {
+      const b = e.target;
+      if (!b.dataset.certeza) { b.dataset.certeza = '1'; b.textContent = 'Apagar mesmo?'; return; }
+      delete mkModMapa()[mk.modelo.slice(2)];
+      mk.modelo = '';
+      save();
+      toast('Modelo apagado.');
+      mkEnviar();
+    };
+    const achar = id => lista.find(r => r.p.id === id);
+    $('#mkEnvLista').addEventListener('click', e => {
+      const t = e.target.closest('button');
+      if (!t) return;
+      if (t.dataset.mkab) abrir(achar(t.dataset.mkab));
+      else if (t.dataset.mkpula) { mk.pulados.add(t.dataset.mkpula); desenhar(); }
+      else if (t.dataset.mkvolta) { mk.pulados.delete(t.dataset.mkvolta); desenhar(); }
+      else if (t.dataset.mksem) {
+        if (!allow('pacientes.editar')) return;
+        const p = getPatient(t.dataset.mksem);
+        if (!p) return;
+        if (t.dataset.v === '1') p.semMarketing = true; else delete p.semMarketing;
+        save();
+        toast(t.dataset.v === '1' ? `${p.name} não vai mais receber mensagens de marketing.` : `${p.name} pode receber mensagens de marketing de novo.`);
+        desenhar();
+      }
+    });
+    $('#mkProx').onclick = () => abrir(lista.find(r => pode(r) && !mk.abertos.has(r.p.id) && !mk.pulados.has(r.p.id)));
+    desenhar();
+  }
+
+  // Planilha do Excel (.xlsx) sem biblioteca de fora: um zip simples com as partes do arquivo
+  const XL_CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  const xlCrc = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = XL_CRC[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  function xlZip(arqs) {
+    const enc = new TextEncoder(), partes = [], central = [];
+    let pos = 0;
+    const d = new Date(), dt = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(), tm = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    arqs.forEach(a => {
+      const nome = enc.encode(a.nome), dados = enc.encode(a.texto), crc = xlCrc(dados);
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+      h.setUint16(10, tm, true); h.setUint16(12, dt, true); h.setUint32(14, crc, true); h.setUint32(18, dados.length, true); h.setUint32(22, dados.length, true);
+      h.setUint16(26, nome.length, true); h.setUint16(28, 0, true);
+      partes.push(new Uint8Array(h.buffer), nome, dados);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true);
+      c.setUint16(12, tm, true); c.setUint16(14, dt, true); c.setUint32(16, crc, true); c.setUint32(20, dados.length, true); c.setUint32(24, dados.length, true);
+      c.setUint16(28, nome.length, true); c.setUint32(42, pos, true);
+      central.push(new Uint8Array(c.buffer), nome);
+      pos += 30 + nome.length + dados.length;
+    });
+    const tamC = central.reduce((t, x) => t + x.length, 0), e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, arqs.length, true); e.setUint16(10, arqs.length, true); e.setUint32(12, tamC, true); e.setUint32(16, pos, true);
+    const tudo = partes.concat(central, [new Uint8Array(e.buffer)]), out = new Uint8Array(tudo.reduce((t, x) => t + x.length, 0));
+    let o = 0;
+    tudo.forEach(x => { out.set(x, o); o += x.length; });
+    return out;
+  }
+  // colunas: [{ t: título, w: largura, tipo: 'txt' | 'num' | 'reais' (centavos) | 'data' (AAAA-MM-DD) }]
+  function xlPlanilha(colunas, linhas, aba) {
+    const xe = s => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const col = n => { let s = ''; n++; while (n) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
+    const serial = v => { const [y, m, d] = v.split('-').map(Number); return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(1899, 11, 30)) / 86400000); };
+    const cel = (v, c, r) => {
+      const ref = col(c) + r, tp = colunas[c].tipo;
+      if (v == null || v === '') return '';
+      if (tp === 'num' && Number.isFinite(Number(v))) return `<c r="${ref}"><v>${Number(v)}</v></c>`;
+      if (tp === 'reais' && Number.isFinite(Number(v))) return `<c r="${ref}" s="2"><v>${(Number(v) / 100).toFixed(2)}</v></c>`;
+      if (tp === 'data' && /^\d{4}-\d{2}-\d{2}$/.test(v)) return `<c r="${ref}" s="3"><v>${serial(v)}</v></c>`;
+      return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xe(v)}</t></is></c>`;
+    };
+    const fim = `${col(colunas.length - 1)}${linhas.length + 1}`, nomeAba = xe(aba).slice(0, 31);
+    const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n', NS = 'http://schemas.openxmlformats.org';
+    const folha = `${X}<worksheet xmlns="${NS}/spreadsheetml/2006/main" xmlns:r="${NS}/officeDocument/2006/relationships"><dimension ref="A1:${fim}"/>`
+      + '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>'
+      + `<cols>${colunas.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.w || 14}" customWidth="1"/>`).join('')}</cols>`
+      + `<sheetData><row r="1">${colunas.map((c, i) => `<c r="${col(i)}1" t="inlineStr" s="1"><is><t>${xe(c.t)}</t></is></c>`).join('')}</row>`
+      + linhas.map((l, j) => `<row r="${j + 2}">${l.map((v, i) => cel(v, i, j + 2)).join('')}</row>`).join('')
+      + `</sheetData><autoFilter ref="A1:${fim}"/></worksheet>`;
+    const estilos = `${X}<styleSheet xmlns="${NS}/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="&quot;R$&quot;\\ #,##0.00"/></numFmts>`
+      + '<fonts count="2"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>'
+      + '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDCE6F2"/><bgColor indexed="64"/></patternFill></fill></fills>'
+      + '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+      + '<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+      + '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'
+      + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+    const fimAbs = `$A$1:$${col(colunas.length - 1)}$${linhas.length + 1}`;
+    return xlZip([
+      { nome: '[Content_Types].xml', texto: `${X}<Types xmlns="${NS}/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>` },
+      { nome: '_rels/.rels', texto: `${X}<Relationships xmlns="${NS}/package/2006/relationships"><Relationship Id="rId1" Type="${NS}/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
+      { nome: 'xl/workbook.xml', texto: `${X}<workbook xmlns="${NS}/spreadsheetml/2006/main" xmlns:r="${NS}/officeDocument/2006/relationships"><sheets><sheet name="${nomeAba}" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'${nomeAba.replace(/'/g, "''")}'!${fimAbs}</definedName></definedNames></workbook>` },
+      { nome: 'xl/_rels/workbook.xml.rels', texto: `${X}<Relationships xmlns="${NS}/package/2006/relationships"><Relationship Id="rId1" Type="${NS}/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${NS}/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+      { nome: 'xl/styles.xml', texto: estilos },
+      { nome: 'xl/worksheets/sheet1.xml', texto: folha }
+    ]);
+  }
+  function xlSalvar(bytes, nomeArq, pronto) {
+    const FS = nativePlugin('Filesystem'), SH = nativePlugin('Share');
+    if (FS && SH) {   // celular: salva e abre o "Compartilhar", como o backup
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      Promise.resolve(FS.writeFile({ path: nomeArq, data: btoa(bin), directory: 'CACHE' }))
+        .then(r => SH.share({ title: 'Planilha do Dente Sempre', text: nomeArq, files: [r.uri] }))
+        .then(pronto)
+        .catch(e => { if (!/cancel/i.test(String(e && e.message))) toast('Não consegui salvar a planilha no celular.'); });
+      return;
+    }
+    const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = nomeArq;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 4000);
+    pronto();
+  }
+  function mkPlanilha(lista) {
+    if (!souAdm()) { toast('Só o administrador baixa a planilha.'); return; }
+    if (!lista.length) { toast('Marque pelo menos um paciente.'); return; }
+    const colunas = [
+      { t: 'Nome', w: 32 }, { t: 'Telefone', w: 17 }, { t: 'WhatsApp', w: 11 }, { t: 'Idade', w: 7, tipo: 'num' }, { t: 'Aniversário', w: 12 },
+      { t: 'Última vinda', w: 13, tipo: 'data' }, { t: 'Dentista(s)', w: 26 }, { t: 'Orçamento', w: 14 }, { t: 'Data do orçamento', w: 13, tipo: 'data' },
+      { t: 'Valor do orçamento', w: 16, tipo: 'reais' }, { t: 'Procedimentos do orçamento', w: 40 }, { t: 'Total feito', w: 14, tipo: 'reais' },
+      { t: 'Faltas', w: 8, tipo: 'num' }, { t: 'Último contato', w: 14, tipo: 'data' }, { t: 'Não quer mensagens', w: 12 }
+    ];
+    const linhas = lista.map(r => [
+      r.p.name, r.p.phone ? phoneOut(r.p.phone) : '', r.wa ? 'Sim' : 'Não', r.idade, /^\d{4}-\d{2}-\d{2}$/.test(r.p.birth || '') ? fmtDM(r.p.birth) : '',
+      r.ultima, nomesJuntos(r.dents.slice().sort((a, b) => ordemDent(a) - ordemDent(b))), r.orc ? mkSitTxt(r.orc) : '', r.orc ? r.orc.data : '',
+      r.orc ? r.orcValor : null, r.orc ? (r.orc.itens || []).map(it => it.proc + (it.dentes ? ` (${it.dentes})` : '')).join('; ') : '', r.total || null,
+      r.faltas, r.ultCont ? mkYmd(new Date(r.ultCont)) : '', r.p.semMarketing ? 'Sim' : ''
+    ]);
+    const at = MK_ATALHOS.find(a => a.id === mk.at);
+    const nomeArq = `dente-sempre-marketing-${at ? norm(at.nome).replace(/[^a-z0-9]+/g, '-') + '-' : ''}${todayStr()}.xlsx`;
+    xlSalvar(xlPlanilha(colunas, linhas, 'Pacientes'), nomeArq, () => toast(`Planilha com ${plural(lista.length, 'paciente', 'pacientes')} (${nomeArq}).`));
+  }
+
+  // ===== Onde as novidades aparecem =====
+  // Cadastro do paciente: Ficha, andamento dos orçamentos, remarcações nas Consultas e "Histórico completo"
+  const _openPatientDetail0112 = openPatientDetail;
+  openPatientDetail = function (id) {
+    const r = _openPatientDetail0112.apply(this, arguments);
+    const p = getPatient(id), m = $('#modal');
+    if (!p || $('#modalWrap').hidden || !m || !$('#pdEdit', m)) return r;
+    try {
+      // Mensagens de marketing (só aparece quando o paciente pediu para não receber)
+      const dl = $('.facts', m);
+      if (dl && p.semMarketing) {
+        const antes = $$('dt', dl).find(x => x.textContent === 'Cadastrado em');
+        const html = '<dt>Marketing</dt><dd><span class="mk-tag">Não quer receber mensagens</span></dd>';
+        if (antes) antes.insertAdjacentHTML('beforebegin', html); else dl.insertAdjacentHTML('beforeend', html);
+      }
+      // Botão Histórico completo (ao lado de Editar dados)
+      const ref = $('#pdArea', m) || $('#pdEdit', m);
+      ref.insertAdjacentHTML('afterend', `<button type="button" class="btn pd-hist" id="pdHist">${I.hist}Histórico completo</button>`);
+      $('#pdHist', m).onclick = () => lnAbrir(p.id);
+      // Ficha (acima de Orçamentos)
+      ficSecao(p, m);
+      // Orçamentos: quantos itens já foram feitos
+      const fics = ficDoPaciente(p.id);
+      $$('.orc-sec [data-orc]', m).forEach(b => {
+        const o = getOrc(b.dataset.orc);
+        if (!o || !(o.itens || []).length) return;
+        const { n, f } = orcAndamento(o, fics);
+        if (!f) return;
+        const lado = b.parentElement && $('.orc-i3', b.parentElement);
+        if (lado) lado.insertAdjacentHTML('beforeend', `<span class="orc-and${f === n ? ' tudo' : ''}">${f === n ? 'Tudo feito' : `${f} de ${n} feitos`}</span>`);
+      });
+      // Consultas: remarcações e mudanças de cada consulta
+      const ul = $('ul.hist', m);
+      if (ul) {
+        const hist = db.appointments.filter(a => a.patientId === id).sort((x, y) => (y.date + y.start).localeCompare(x.date + x.start));
+        const lista = hist.some(a => a.grupo) ? umaPorGrupo(hist) : hist, lis = $$(':scope > li', ul);
+        if (lis.length === lista.length) lista.forEach((a, i) => {
+          const linhas = (a.mudancas || []).map(x => ({ x, t: hmFrases(x, true) })).filter(y => y.t.length);
+          if (!linhas.length) return;
+          const alvo = $(':scope > div', lis[i]) || lis[i];
+          alvo.insertAdjacentHTML('beforeend', linhas.map(y => `<div class="sub hm-linha">${I.resched}<span>${esc(y.t.join(' · '))} <span class="hm-quem">· ${esc(hmQuem(y.x))}</span></span></div>`).join(''));
+        });
+      }
+    } catch (e) { /* o cadastro abre mesmo se uma parte nova falhar */ }
+    return r;
+  };
+  ASSIST_TOPICOS.forEach(t => { if (t && t.abrir === _openPatientDetail0112) t.abrir = openPatientDetail; });
+
+  // Detalhe da consulta: histórico desta consulta e "Anotar na ficha"
+  const _openApptModal0112 = openApptModal;
+  openApptModal = function (id) {
+    const r = _openApptModal0112.apply(this, arguments);
+    const a = getAppt(id), m = $('#modal');
+    if (!a || $('#modalWrap').hidden || !m || !$('.facts', m)) return r;
+    try {
+      const ms = (a.mudancas || []).map(x => ({ x, t: hmFrases(x, false) })).filter(y => y.t.length);
+      if (ms.length) {
+        $('.facts', m).insertAdjacentHTML('beforeend', `<dt>Mudanças</dt><dd><ul class="hm-lista">${ms.slice().reverse().map(y => `<li>${esc(y.t.join(' · '))} <span class="hm-quem">· ${esc(hmQuem(y.x))}</span></li>`).join('')}</ul></dd>`);
+      }
+      if (can('pacientes.editar') && a.status !== 'deleted' && a.date <= todayStr()) {
+        const ja = ficDaConsultaAchar(a);
+        const bt = `<button class="btn fic-bt-ap" id="aFicha">${I.ficha}${ja ? 'Ver na ficha' : 'Anotar na ficha'}</button>`;
+        const acts = $('.actions', m);
+        if (acts) acts.insertAdjacentHTML('beforeend', bt); else m.insertAdjacentHTML('beforeend', `<div class="actions">${bt}</div>`);
+        $('#aFicha', m).onclick = () => ficDaConsulta(getAppt(id));
+      }
+    } catch (e) { /* segue sem as partes novas */ }
+    return r;
+  };
+  // Menu da consulta (botão direito / toque longo): "Anotar na ficha…" logo depois de "Histórico do paciente"
+  ACT_PERM.ficha = 'pacientes.editar';
+  const _apptMenuItems0112 = apptMenuItems;
+  apptMenuItems = function (a) {
+    const items = _apptMenuItems0112.apply(this, arguments);
+    if (!a || a.status === 'deleted') return items;
+    const i = items.findIndex(it => it && it.act === 'history');
+    const ja = ficDaConsultaAchar(a);
+    items.splice(i >= 0 ? i + 1 : items.length, 0, { act: 'ficha', label: ja ? 'Ver na ficha' : 'Anotar na ficha…', icon: I.ficha, disabled: !ja && a.date > todayStr(), run: () => ficDaConsulta(a) });
+    return items;
+  };
+  // Marcou "Veio": aviso pequeno com o botão "Anotar na ficha" (some sozinho; não obriga nada)
+  let ficAvisoTimer = null;
+  function ficAviso(texto, a) {
+    let el = $('#ficAviso');
+    if (!el) { el = document.createElement('div'); el.id = 'ficAviso'; el.className = 'toast fic-aviso'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
+    el.innerHTML = `<span>${esc(texto)}</span><button type="button" class="btn btn-small" id="ficAvisoBt">${I.ficha}Anotar na ficha</button><button type="button" class="fic-aviso-x" aria-label="Fechar o aviso">${I.x}</button>`;
+    el.hidden = false;
+    $('#ficAvisoBt', el).onclick = () => { el.hidden = true; ficDaConsulta(getAppt(a.id)); };
+    $('.fic-aviso-x', el).onclick = () => { el.hidden = true; };
+    clearTimeout(ficAvisoTimer);
+    ficAvisoTimer = setTimeout(() => { el.hidden = true; }, 8000);
+  }
+  const _markArrived0112 = markArrived;
+  markArrived = function (id) {
+    const a0 = getAppt(id), antes = a0 && a0.status;
+    const r = _markArrived0112.apply(this, arguments);
+    const a = getAppt(id);
+    if (a && antes !== 'arrived' && a.status === 'arrived' && can('pacientes.editar') && !ficDaConsultaAchar(a)) {
+      const t = $('#toast');
+      const msg = t && !t.hidden ? t.textContent : 'Chegada registrada.';
+      if (t) t.hidden = true;
+      ficAviso(msg, a);
+    }
+    return r;
+  };
+
+  // Editar paciente: "Não quer receber mensagens de marketing"
+  const _openPatientEdit0112 = openPatientEdit;
+  openPatientEdit = function (id) {
+    const r = _openPatientEdit0112.apply(this, arguments);
+    const p = getPatient(id), form = $('#peForm');
+    if (!p || !form) return r;
+    const hint = $('.hint', form);
+    const html = `<label class="fitrow mk-optout" for="peSemMk"><input type="checkbox" id="peSemMk"${p.semMarketing ? ' checked' : ''}>
+      <span><b>Não quer receber mensagens de marketing</b><span class="hint">O Marketing deixa este paciente de fora das mensagens.</span></span></label>`;
+    if (hint) hint.insertAdjacentHTML('beforebegin', html); else form.insertAdjacentHTML('afterbegin', html);
+    const orig = form.onsubmit;
+    form.onsubmit = function (e) {
+      const tinha = !!p.semMarketing, antes = p.editedAt;
+      if ($('#peSemMk').checked) p.semMarketing = true; else delete p.semMarketing;
+      const res = orig.apply(this, arguments);
+      if (p.editedAt === antes) { if (tinha) p.semMarketing = true; else delete p.semMarketing; }   // não salvou: volta como estava
+      return res;
+    };
+    return r;
+  };
+
+  // Menu: Marketing (Menu → Pacientes e Configurações → Mensagens)
+  ACT_PERM.marketing = 'confirmar';
+  const _baseMenuGroups0112 = baseMenuGroups;
+  baseMenuGroups = function () {
+    const gs = _baseMenuGroups0112.apply(this, arguments);
+    if (!mkPodeUsar()) return gs;
+    const g = gs.find(x => x.title === 'Pacientes');
+    const item = { id: 'marketing', icon: I.mega, label: 'Marketing', sub: 'Filtros, planilha do Excel e WhatsApp', run: () => mkAbrir() };
+    if (g) g.items.push(item); else gs.splice(1, 0, { title: 'Pacientes', items: [item] });
+    return gs;
+  };
+  const _openMenu0112 = openMenu;
+  openMenu = function (titulo, itens) {
+    if (titulo === 'Configurações' && Array.isArray(itens) && mkPodeUsar() && !itens.some(it => it && it.act === 'marketing')) {
+      const i = itens.findIndex(it => it && it.act === 'groupmsg');
+      if (i >= 0) {
+        const args = Array.from(arguments);
+        args[1] = itens.slice(0, i + 1).concat([{ act: 'marketing', label: 'Marketing…', icon: I.mega, run: () => mkAbrir() }], itens.slice(i + 1));
+        return _openMenu0112.apply(this, args);
+      }
+    }
+    return _openMenu0112.apply(this, arguments);
+  };
+
+  // Sincronização: fichas e contatos de marketing (área Pacientes), modelos de marketing (Configurações)
+  SYNC_AREAS.find(x => x.id === 'pacientes').parts.push('fichas', 'mkContatos');
+  SYNC_AREAS.find(x => x.id === 'configuracoes').parts.push('mkModelos');
+  PART_AREA.fichas = 'pacientes'; PART_AREA.mkContatos = 'pacientes'; PART_AREA.mkModelos = 'configuracoes';
+  const SYNC_LISTAS_0112 = ['fichas', 'mkContatos'];
+  const _syncRecords0112 = syncRecords;
+  syncRecords = function (d) {
+    const out = _syncRecords0112.apply(this, arguments);
+    if (d) {
+      SYNC_LISTAS_0112.forEach(k => { if (Array.isArray(d[k])) d[k].forEach(x => { if (x && x.id) out[k + ':' + x.id] = x; }); });
+      const mm = d.mkModelos;
+      if (mm && typeof mm === 'object' && !Array.isArray(mm)) Object.keys(mm).forEach(k => { if (mm[k]) out['mkModelos:' + k] = mm[k]; });
+    }
+    return out;
+  };
+  const _applyRemote0112b = applyRemote;
+  applyRemote = function (c) {
+    if (c && typeof c.key === 'string') {
+      const i = c.key.indexOf(':'), part = c.key.slice(0, i), id = c.key.slice(i + 1);
+      const apaga = c.op === 'apagar' || !c.data || typeof c.data !== 'object';
+      if (SYNC_LISTAS_0112.includes(part)) {
+        if (!Array.isArray(db[part])) db[part] = [];
+        const arr = db[part], j = arr.findIndex(x => x && x.id === id);
+        if (apaga) { if (j >= 0) arr.splice(j, 1); }
+        else { const v = JSON.parse(JSON.stringify(c.data)); if (j >= 0) arr[j] = v; else arr.push(v); }
+        return;
+      }
+      if (part === 'mkModelos') {
+        const mapa = mkModMapa();
+        if (apaga) delete mapa[id]; else mapa[id] = JSON.parse(JSON.stringify(c.data));
+        return;
+      }
+    }
+    return _applyRemote0112b.apply(this, arguments);
+  };
+  const _descreverPendente0112 = descreverPendente;
+  descreverPendente = function (c) {
+    if (c.key.startsWith('fichas:')) {
+      const f = getFic(c.key.slice(7)), p = f && getPatient(f.patientId);
+      return c.op === 'apagar' || !f ? 'Atendimento da ficha apagado' : `Ficha · ${p ? p.name : 'Paciente'} · ${fmtDM(f.data)}`;
+    }
+    if (c.key.startsWith('mkContatos:')) {
+      const x = mkContDb().find(y => y && y.id === c.key.slice(11)), p = x && getPatient(x.patientId);
+      return `Marketing · mensagem para ${p ? p.name : 'paciente'}`;
+    }
+    if (c.key.startsWith('mkModelos:')) return 'Modelo de mensagem do Marketing';
+    return _descreverPendente0112.apply(this, arguments);
+  };
+  // Desfazer: a "foto" também guarda a ficha e os contatos (juntar pacientes muda de quem eles são)
+  const _desfFoto0112 = desfFoto;
+  desfFoto = function () {
+    const m = _desfFoto0112.apply(this, arguments);
+    SYNC_LISTAS_0112.forEach(k => { if (Array.isArray(db[k])) db[k].forEach(x => { if (x && x.id) m.set(k + ':' + x.id, JSON.stringify(x)); }); });
+    return m;
+  };
+  // Começar do zero (sem servidor): a ficha e os contatos de marketing também saem
+  const _abrirComecarDoZero0112 = abrirComecarDoZero;
+  abrirComecarDoZero = function () {
+    const r = _abrirComecarDoZero0112.apply(this, arguments);
+    const bt = $('#czIr'), av = $('.dp-aviso p', $('#modal'));
+    if (av && ficsDb().length) av.insertAdjacentText('beforeend', ' A ficha dos pacientes também sai.');
+    if (bt && typeof bt.onclick === 'function' && !bt.dataset.f0112) {
+      bt.dataset.f0112 = '1';
+      const orig = bt.onclick;
+      bt.onclick = function () {
+        const res = orig.apply(this, arguments);
+        if (!db.appointments.length && !db.patients.length && !db.dentists.length && (ficsDb().length || mkContDb().length)) { db.fichas = []; db.mkContatos = []; save(); }
+        return res;
+      };
+    }
+    return r;
+  };
+
+  // ===== Assistente: as novidades de 01/12 =====
+  const AI_FIC = /\b(fichas?|prontuarios?|evolucao do tratamento)\b/;
+  const AI_MKT = /\b(marketing|campanhas?|divulga\w*|orcamentos (em aberto|abertos|nao aprovados|recusados|pendentes|parados)|(pacientes )?sumidos|quem (nao vem mais|sumiu|nao volta|mais (fez|gastou|investiu))|tratamentos? (pela metade|incompletos?|parados?)|(pacientes|quem|lista) (\w+ ){0,3}retorno|planilha (de|dos|com os) pacientes)\b/;
+  const AI_HIST = /\b(historico completo|linha do tempo|tudo (o que aconteceu|do paciente)|remarcacoes|quem remarcou|quando (foi )?remarcad\w*|foi remarcad\w*)\b/;
+  ASSIST_TOPICOS.unshift(
+    { k: AI_FIC, nome: 'Ficha do paciente', cam: 'Pacientes → abra o paciente → Ficha → + Anotar atendimento. Também no menu da consulta (Anotar na ficha) e no aviso que aparece ao marcar Veio',
+      faz: 'Guarda cada atendimento: data, dentes, procedimento, dentista e valor. Fica no cadastro do paciente, dá para puxar os itens do orçamento (o orçamento mostra o que já foi feito) e imprimir a ficha pelo computador.',
+      own: true, abrir: openPatientsModal, pode: () => can('pacientes.ver'), quem: 'o administrador e a recepção' },
+    { k: AI_MKT, nome: 'Marketing', cam: 'Menu → Pacientes → Marketing',
+      faz: 'Acha pacientes com atalhos e filtros (orçamento em aberto ou não aprovado, tratamento pela metade, retorno de procedimento, sumidos, quem mais fez, aniversário, idade, dentista). Com os marcados, baixa a planilha do Excel (administrador) ou abre o WhatsApp de um por um com o texto pronto. Nada é enviado sozinho.',
+      own: true, abrir: () => mkAbrir(), pode: mkPodeUsar, quem: 'o administrador e a recepção' },
+    { k: AI_HIST, nome: 'Histórico completo do paciente', cam: 'Pacientes → abra o paciente → Histórico completo',
+      faz: 'Mostra tudo o que aconteceu com o paciente, com quem fez e quando: consultas marcadas, remarcadas (de que dia para que dia), Veio, Não veio, excluídas, ficha, orçamentos, mudanças no cadastro e mensagens. Nas Consultas do cadastro, cada remarcação aparece embaixo da consulta.',
+      own: true, abrir: openPatientsModal, pode: () => can('pacientes.ver'), quem: 'o administrador e a recepção' }
+  );
+  ASSIST_TOPICOS.forEach(t => { if (t && t.nome === 'Remarcar' && !/histórico/.test(t.faz)) t.faz += ' A remarcação fica no histórico do paciente: de que dia para que dia, quando e quem remarcou.'; });
+  const _aiHandle0112 = aiHandle;
+  aiHandle = function (raw) {
+    const t = aiNormV7(raw);
+    if (!t) return _aiHandle0112.apply(this, arguments);
+    const pergunta = /^(?:e )?(onde|aonde|cade|como|o que e|o que faz|para que serve|pra que serve|qual menu)\b/.test(t) || /\b(onde fica|como (faco|funciona|uso|eu|anoto|imprimo|mando|baixo))\b/.test(t);
+    const topico = k => ASSIST_TOPICOS.find(x => x.k === k);
+    // Marketing (antes do orçamento: "orçamentos em aberto" é um atalho do Marketing)
+    if (AI_MKT.test(t)) {
+      if (!mkPodeUsar()) return unsure('Seu usuário não usa o Marketing. Quem pode: o administrador e a recepção.');
+      if (pergunta) return aiResponderTopico(topico(AI_MKT), false);
+      const at = /orcamentos (em aberto|abertos|pendentes|parados)/.test(t) ? 'aberto' : /orcamentos (nao aprovados|recusados)/.test(t) ? 'recusado'
+        : /tratamento/.test(t) ? 'metade' : /retorno/.test(t) ? 'retorno' : /sumid|nao vem|sumiu|nao volta/.test(t) ? 'sumidos' : /mais (fez|gastou|investiu)/.test(t) ? 'top' : '';
+      mkAbrir(at || undefined);
+      if (at === 'retorno') {
+        const proc = ficProcs().slice().sort((a, b) => b.length - a.length).find(x => new RegExp(`\\bretorno (de |da |do )?${escRe(norm(x))}\\b`).test(t));
+        if (proc && mk) { mk.f.ficProc = proc; mkLista(); }
+      }
+      const nome = at ? (MK_ATALHOS.find(a => a.id === at) || {}).nome : '';
+      return ans(`Abri o <b>Marketing</b>${nome ? ` com o atalho <b>${esc(nome)}</b>` : ''}. Marque os pacientes e escolha <b>${souAdm() ? 'Baixar planilha</b> ou <b>' : ''}Mandar WhatsApp</b>.`);
+    }
+    // Histórico completo ("histórico completo da Maria", "quando a consulta do João foi remarcada?")
+    if (AI_HIST.test(t)) {
+      if (!can('pacientes.ver')) return unsure('Seu usuário não vê o histórico dos pacientes. Quem pode: o administrador e a recepção.');
+      const ap = aiPatient(t);
+      if (ap.ambiguous) return ambiguousPatients(ap.ambiguous);
+      if (!ap.p) return aiResponderTopico(topico(AI_HIST), false);
+      lnAbrir(ap.p.id, /remarc/.test(t) ? 'consulta' : 'tudo');
+      return ans(`Abri o <b>histórico completo</b> de <b>${esc(ap.p.name)}</b>.`);
+    }
+    // Ficha ("anotar na ficha da Maria", "ficha do João", "onde fica a ficha?")
+    if (AI_FIC.test(t)) {
+      if (!can('pacientes.ver')) return unsure('Seu usuário não vê a ficha dos pacientes. Quem pode: o administrador e a recepção.');
+      const ap = aiPatient(t);
+      if (ap.ambiguous && !pergunta) return ambiguousPatients(ap.ambiguous);
+      if (pergunta || !ap.p) return aiResponderTopico(topico(AI_FIC), false);
+      if (/\b(anot\w*|registr\w*|nov[oa]|lanc\w*|coloc\w*|escrev\w*|preench\w*)\b/.test(t)) {
+        if (!can('pacientes.editar')) return unsure('Seu usuário não anota na ficha. Quem pode: o administrador e a recepção.');
+        ficAbrir(null, ap.p.id, null, 'paciente');
+        return ans(`Abri um <b>atendimento novo</b> na ficha de <b>${esc(ap.p.name)}</b>. Coloque os dentes, o procedimento, o dentista e o valor.`);
+      }
+      if (/\b(imprim\w*)\b/.test(t) && !APP.celular) { openPatientDetail(ap.p.id); ficImprimirEscolher(ap.p); return ans(`Escolha o período para imprimir a ficha de <b>${esc(ap.p.name)}</b>.`); }
+      openPatientDetail(ap.p.id);
+      const n = ficDoPaciente(ap.p.id).filter(ficAtiva).length;
+      setTimeout(() => { const s = $('.fic-sec'); if (s) s.scrollIntoView({ block: 'start', behavior: 'smooth' }); }, 60);
+      return ans(`Abri o cadastro de <b>${esc(ap.p.name)}</b>: ${n} ${n === 1 ? 'atendimento' : 'atendimentos'} na <b>Ficha</b>.`);
+    }
+    return _aiHandle0112.apply(this, arguments);
+  };
+  const _aiHelp0112 = aiHelp;
+  aiHelp = function () {
+    const r = _aiHelp0112.apply(this, arguments);
+    if (r && typeof r.html === 'string') r.html = r.html.replace('</ul>', `<li>“anotar na ficha da Maria”, “ficha do João”, “histórico completo da Ana”</li>
+        ${mkPodeUsar() ? '<li>“orçamentos em aberto”, “pacientes sumidos”, “pacientes para retorno de limpeza”, “marketing”</li>' : ''}
+      </ul>`);
+    return r;
+  };
+
+  // ===== Aparência das novidades de 01/12 =====
+  (function () {
+    const st = document.createElement('style');
+    st.textContent = `
+  /* Histórico */
+  .pd-hist,.fic-bt-ap{display:inline-flex;align-items:center;gap:8px;margin-left:6px}
+  .pd-hist svg,.fic-bt-ap svg{width:16px;height:16px;flex:none}
+  .fic-bt-ap{margin-left:0}
+  .hm-linha{display:flex;align-items:flex-start;gap:5px;color:var(--accent-dark)}
+  .hm-linha svg{width:14px;height:14px;flex:none;margin-top:2px}
+  .hm-quem{color:var(--muted)}
+  .hm-lista{margin:0;padding-left:18px;font-size:14px}
+  .hm-lista li{margin:2px 0;overflow-wrap:anywhere}
+  .ln-filtros{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+  .ln-chip{padding:3px 14px}
+  .ln-chip[aria-checked="true"]{background:var(--select);border-color:var(--accent);color:var(--accent-dark);font-weight:700}
+  .ln-dia{margin:14px 0 4px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
+  .ln-lista > .ln-dia:first-child{margin-top:0}
+  .ln{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+  .ln li{display:grid;grid-template-columns:46px minmax(0,1fr);gap:8px;padding:6px 8px;border-left:4px solid var(--line-strong);background:#fff;border-radius:0 var(--r) var(--r) 0}
+  .ln li.ln-consulta{border-left-color:var(--appt-border)}
+  .ln li.ln-ficha{border-left-color:var(--green)}
+  .ln li.ln-orcamento{border-left-color:var(--amber)}
+  .ln li.ln-cadastro{border-left-color:#8a94a3}
+  .ln li.ln-mensagem{border-left-color:var(--cyan)}
+  .ln-h{font-variant-numeric:tabular-nums;color:var(--muted);font-size:14px}
+  .ln-t{overflow-wrap:anywhere;font-size:15px}
+  .ln-t small{display:block;color:var(--muted);font-size:12.5px}
+  /* Ficha */
+  .fic-sec{margin-top:4px}
+  .fic-top{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
+  .fic-top .field{width:190px;max-width:100%}
+  .fic-puxar{display:inline-flex;align-items:center;gap:6px}
+  .fic-puxar svg{width:16px;height:16px}
+  .fic-cab,.fic-lin{display:grid;grid-template-columns:minmax(130px,1.1fr) minmax(170px,2.4fr) minmax(140px,1.3fr) minmax(96px,.9fr) 34px;gap:6px;align-items:center}
+  .fic-cab{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;padding:0 2px}
+  .fic-cab span:nth-child(4){text-align:right}
+  .fic-lin input,.fic-lin select{min-width:0;width:100%}
+  .fic-orig{grid-column:1 / -1;font-size:12.5px;color:var(--green-ink);margin:-2px 0 2px 2px}
+  .fic-px{border:1px solid var(--accent-line);background:#f7faff;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+  .fpx-top,.fpx-pe{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .fpx-pe .hint{margin:0}
+  .fpx-orc{display:flex;flex-direction:column;gap:4px;border-top:1px solid var(--accent-line);padding-top:8px}
+  .fpx-orc-t{font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .fpx-it{display:flex;align-items:center;gap:10px;padding:5px 8px;border:1px solid var(--line);background:#fff;border-radius:var(--r);cursor:pointer;font-size:14.5px}
+  .fpx-it input{width:20px;height:20px;min-height:0;margin:0;flex:none;accent-color:var(--accent)}
+  .fpx-it.feito{background:#f6fbf7}
+  .fpx-txt{flex:1;min-width:0;overflow-wrap:anywhere}
+  .fic-excl-aviso{border:1px solid var(--red);background:var(--red-soft);color:var(--red-ink);padding:8px 12px;font-weight:600}
+  .fic-excl-box{border:1px solid var(--red);background:var(--red-soft);padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+  .fic-excl-box .hint{margin:0}
+  .fic-excl-bts{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+  .fic-quem{margin:0}
+  .fic-bts{display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .fic-lista li{border-left-color:var(--green)}
+  .fic-li-excl{opacity:.75;border-left-color:var(--red)!important}
+  .fic-li-excl .orc-i1,.fic-li-excl .orc-i2:not(.fic-mot){text-decoration:line-through}
+  .fic-mot{color:var(--red-ink)!important}
+  .orc-and{font-size:12.5px;font-weight:700;color:var(--green-ink);background:var(--green-soft);border-radius:10px;padding:1px 8px}
+  .orc-and.tudo{color:#fff;background:var(--green)}
+  .fic-chk b{color:inherit}
+  .fic-chk input{accent-color:var(--accent)}
+  .fic-aviso{display:flex;align-items:center;gap:10px;text-align:left;z-index:131}
+  .fic-aviso .btn{display:inline-flex;align-items:center;gap:6px;background:#fff;color:#22304a;border-color:#fff;flex:none}
+  .fic-aviso .btn svg{width:15px;height:15px}
+  .fic-aviso-x{border:0;background:transparent;color:#c9d3e4;cursor:pointer;display:grid;place-items:center;padding:4px;flex:none}
+  .fic-aviso-x svg{width:15px;height:15px}
+  /* Marketing */
+  .mk{display:flex;flex-direction:column;gap:10px}
+  .mk-atalhos{display:flex;flex-wrap:wrap;gap:6px}
+  .mk-at{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:6px 12px;border:1px solid var(--line-strong);border-radius:var(--r);background:#fff;cursor:pointer;text-align:left;color:#26324a;font-size:14px;max-width:100%}
+  .mk-at small{color:var(--muted);font-size:12px}
+  .mk-at:hover{background:var(--accent-hover)}
+  .mk-at[aria-pressed="true"]{background:var(--select);border-color:var(--accent);color:var(--accent-dark)}
+  .mk-filtros{border:1px solid var(--line);border-radius:var(--r);background:#fafbfd}
+  .mk-filtros summary{cursor:pointer;padding:8px 12px;font-weight:700}
+  .mk-nf{font-weight:400;color:var(--accent-dark)}
+  .mk-grupos{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;padding:0 12px 4px}
+  .mk-g{border:1px solid var(--line);border-radius:var(--r);background:#fff;margin:0;padding:6px 10px 10px;display:flex;flex-direction:column;gap:6px;min-width:0}
+  .mk-g legend{font-weight:700;font-size:13px;color:var(--accent-dark);padding:0 4px;text-transform:uppercase;letter-spacing:.03em}
+  .mk-g .field{min-width:0}
+  .mk-par{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  .mk-chk{display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer}
+  .mk-chk input{width:18px;height:18px;min-height:0;margin:0;accent-color:var(--accent)}
+  .mk-nota{margin:0;font-size:12.5px}
+  .mk-limpar{padding:2px 12px 10px;text-align:right}
+  .mk-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .mk-conta{font-size:14px}
+  .mk-bar-bts{display:flex;gap:6px;flex-wrap:wrap}
+  .mk-bt-ic{display:inline-flex;align-items:center;gap:6px}
+  .mk-bt-ic svg{width:15px;height:15px}
+  .mk-tab-wrap{border:1px solid var(--line);border-radius:var(--r);overflow:auto;max-height:min(56vh,620px)}
+  .mk-tab{width:100%;border-collapse:collapse;font-size:14px}
+  .mk-tab th{position:sticky;top:0;background:#f3f6fa;z-index:1;text-align:left;font-size:12px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+  .mk-tab td{padding:6px 8px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+  .mk-tab tr.mk-sem td{color:var(--muted)}
+  .mk-c0{width:34px}
+  .mk-c0 input{width:18px;height:18px;min-height:0;margin:0;accent-color:var(--accent)}
+  .mk-ord{border:0;background:transparent;padding:0;font:inherit;color:inherit;text-transform:inherit;letter-spacing:inherit;cursor:pointer}
+  .mk-ord[aria-pressed="true"]{color:var(--accent-dark)}
+  .mk-nome{border:0;background:transparent;padding:0;font:inherit;font-weight:700;color:var(--accent-dark);cursor:pointer;text-align:left}
+  .mk-nome:hover{text-decoration:underline}
+  .mk-cp small{display:block;color:var(--muted);font-size:12.5px}
+  .mk-tag{display:inline-block;font-size:12px;font-weight:700;color:var(--red-ink);background:var(--red-soft);border-radius:10px;padding:0 7px}
+  .mk-mais{text-align:center}
+  .mk-msg{display:flex;flex-direction:column;gap:6px}
+  .mk-tags{margin:0}
+  .mk-salvar{display:flex;align-items:flex-end;gap:8px}
+  .mk-salvar .field{flex:1}
+  .mk-nq{color:var(--red-ink)}
+  @media (max-width:900px){
+    .fic-cab{display:none}
+    .fic-lin{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 40px;grid-template-areas:"d d x" "p p p" "t v v" "o o o";border:1px solid var(--line);padding:8px;row-gap:8px}
+    .fic-lin .orc-dentes{grid-area:d}
+    .fic-lin .fic-p{grid-area:p}
+    .fic-lin .fic-dt{grid-area:t}
+    .fic-lin .fic-v{grid-area:v}
+    .fic-lin .orc-x{grid-area:x;justify-self:end}
+    .fic-lin .fic-orig{grid-area:o;margin:0}
+  }
+  @media (max-width:700px){
+    .mk-tab-wrap{max-height:none;border:0;overflow:visible}
+    .mk-tab thead{display:none}
+    .mk-tab,.mk-tab tbody{display:block}
+    .mk-tab tr{display:grid;grid-template-columns:34px minmax(0,1fr) minmax(0,1fr);gap:2px 8px;border:1px solid var(--line);border-left:4px solid var(--accent-line);border-radius:var(--r);padding:8px;margin-bottom:6px;background:#fff}
+    .mk-tab td{display:block;border:0;padding:0;font-size:14px}
+    .mk-tab td.mk-c0{grid-row:1 / span 4}
+    .mk-tab td.mk-cp{grid-column:2 / -1}
+    .mk-tab td[data-l]:not(.mk-cp)::before{content:attr(data-l) ": ";color:var(--muted);font-size:12.5px}
+  }
+  @media (max-width:600px){
+    .pd-hist{margin:6px 0 0}
+    .fic-top .field{width:100%}
+    .fic-puxar{width:100%;justify-content:center;height:44px}
+    .fic-lin input,.fic-lin select,.fic-lin .orc-dbt{height:44px}
+    .fpx-it{min-height:44px}
+    .fic-bts .orc-pr-bt{display:none}
+    .mk-at{flex:1 1 calc(50% - 6px)}
+    .mk-grupos{grid-template-columns:1fr;padding:0 8px 4px}
+    .mk-bar-bts{width:100%}
+    .mk-bar-bts .btn{flex:1 1 auto;height:44px}
+    .mk-chk input,.mk-c0 input{width:24px;height:24px}
+    .ln li{grid-template-columns:42px minmax(0,1fr)}
+    .ln-chip{min-height:40px}
+    .fic-aviso{flex-wrap:wrap;justify-content:center}
+  }
+  @media print{
+    #printArea .fic-tab{table-layout:fixed}
+    #printArea .fic-tab th:nth-child(1){width:13%}
+    #printArea .fic-tab th:nth-child(2){width:13%}
+    #printArea .fic-tab th:nth-child(3){width:auto}
+    #printArea .fic-tab th:nth-child(4){width:22%}
+    #printArea .fic-tab th:nth-child(5){width:15%}
+    #printArea .fic-tab td{overflow-wrap:anywhere}
+    #printArea .fic-tab .fpr-obs td{font-size:9.5pt;color:#333;border-top:0}
+  }`;
+    document.head.appendChild(st);
+  })();
+  // ---------- fim dos pedidos de 01/12 ----------
+
+
   function baseMenuGroups() {
     const today = todayStr();
     const nToday = db.appointments.filter(a => a.date === today && a.status === 'scheduled').length;
